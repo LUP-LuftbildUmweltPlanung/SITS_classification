@@ -48,6 +48,8 @@ def prepare_dataset(args):
 
     return traindataloader, validdataloader
 
+
+# OPTUNA: make this one into objective
 def train(args):
     assert args['response'] in ["regression", "classification"]
     if args['response'] == "regression":
@@ -107,6 +109,7 @@ def train(args):
 
     pass
 
+# OPTUNA: this should be build_model_custom
 def getModel(args):
 
     if args['model'] == "rnn":

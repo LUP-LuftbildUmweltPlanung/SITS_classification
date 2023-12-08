@@ -1,0 +1,171 @@
+import sys
+sys.path.append("./models")
+
+import numpy as np
+import torch
+#import torch.nn as nn
+
+
+from models.TransformerEncoder import TransformerEncoder
+from models.multi_scale_resnet import MSResNet
+from models.TempCNN import TempCNN
+from models.rnn import RNN
+from utils.Dataset import Dataset
+from utils.trainer import Trainer
+from torch.utils.data.sampler import RandomSampler, SequentialSampler
+from utils.logger import Logger
+from utils.scheduled_optimizer import ScheduledOptim
+import torch.optim as optim
+import os
+
+#from torchtnt.framework.callbacks import SystemResourcesMonitor
+#from torchtnt.utils.loggers.logger import MetricLogger
+
+
+
+
+def prepare_dataset(args):
+
+
+    #ImbalancedDatasetSampler
+
+    valid_dataset_list = Dataset(root=args['data_root'], partition=args['valid_on'],
+                                                classes=args['classes_lst'], seed=args['seed'], response=args['response'])
+
+
+    train_dataset_list = Dataset(root=args['data_root'], partition=args['train_on'],
+                                                classes=args['classes_lst'], seed=args['seed'], response=args['response'])
+
+
+    print("setting random seed to "+str(args['seed']))
+    np.random.seed(args['seed'])
+    if args['seed'] is not None:
+        torch.random.manual_seed(args['seed'])
+
+    traindataloader = torch.utils.data.DataLoader(dataset=train_dataset_list, sampler=RandomSampler(train_dataset_list),
+                                                  batch_size=args['batchsize'], num_workers=args['workers'])
+
+    validdataloader = torch.utils.data.DataLoader(dataset=valid_dataset_list, sampler=SequentialSampler(valid_dataset_list),
+                                                 batch_size=args['batchsize'], num_workers=args['workers'])
+
+    return traindataloader, validdataloader
+
+
+# OPTUNA: make this one into objective(trial)
+#def train(args):
+def train(trial,args):
+
+    assert args['response'] in ["regression", "classification"]
+    if args['response'] == "regression":
+        args['classes_lst'] = [0]
+
+    traindataloader, validdataloader = prepare_dataset(args)
+
+    args['nclasses'] = traindataloader.dataset.nclasses
+    args['seqlength'] = traindataloader.dataset.sequencelength
+    args['input_dims'] = traindataloader.dataset.ndims
+
+    print(f"sequence_length is: {args['seqlength']}")
+
+    # OPTUNA: this is the build_model_custom(trial)
+    #model = getModel(args)
+    model = getModel(trial,args)
+
+    store = os.path.join(args['store'],args['model'])
+
+    logger = Logger(columns=["accuracy"], modes=["train", "valid"], rootpath=store)
+
+    learning_rate=trial.suggest_loguniform('learning_rate', 1e-5, 1e-2)
+    weight_decay=trial.suggest_loguniform('weight_decay', 1e-6, 1e-3)
+
+
+    if args['model'] in ["transformer"]:
+        optimizer = ScheduledOptim(
+            optim.Adam(
+                filter(lambda x: x.requires_grad, model.parameters()),
+                betas=(0.9, 0.98), eps=1e-09, weight_decay=args['weight_decay']),
+            model.d_model, args['warmup'])
+    elif args['model'] in ["rnn", "msresnet","tempcnn"]:
+        optimizer = optim.Adam(
+            filter(lambda x: x.requires_grad, model.parameters()),
+            #betas=(0.9, 0.999), eps=1e-08, weight_decay=args['weight_decay'], lr=args['learning_rate'])
+            betas=(0.9, 0.999), eps=1e-08, weight_decay=weight_decay, lr=learning_rate)
+    else:
+        raise ValueError(args['model'] + "no valid model. either 'rnn', 'msresnet', 'transformer', 'tempcnn'")
+
+    config = dict(
+        epochs=args['epochs'],
+        #learning_rate=args['learning_rate'],
+        learning_rate=learning_rate,
+        store=store,
+        checkpoint_every_n_epochs=args['checkpoint_every_n_epochs'],
+        test_every_n_epochs=args['valid_every_n_epochs'],
+        logger=logger,
+        optimizer=optimizer,
+        response = args['response']
+    )
+
+
+    #sysresmonitor_callback = SystemResourcesMonitor(loggers=MetricLogger)
+
+    # OPTUNA: here we need train_and_evaluate(params, model, trial)
+    #trainer = Trainer(model,traindataloader,validdataloader,**config)
+    trainer = Trainer(trial,model,traindataloader,validdataloader,**config)
+    logger = trainer.fit()
+    #logger = trainer.fit(callbacks=[sysresmonitor_callback])
+
+    # stores all stored values in the rootpath of the logger
+    logger.save()
+
+    #print("logger:")
+    #print(logger.get_data())
+    #print(type(logger.get_data()))
+    #print("last result:")
+    #print(logger.get_data().iloc[-1]['rmse'])
+
+    #pth = store+"/npy/confusion_matrix_{epoch}.npy".format(epoch = args[epochs)
+    #parse_run(store, args['classmapping'], outdir=store)
+
+    #pass
+    if config['response'] == 'classification':
+        return logger.get_data().iloc[-1]['accuracy']
+    else:
+        return logger.get_data().iloc[-1]['rmse']
+
+# OPTUNA: this should be build_model_custom
+#def getModel(args):
+def getModel(trial,args):
+
+    if args['model'] == "rnn":
+        model = RNN(input_dim=args['input_dims'], nclasses=args['nclasses'], hidden_dims=args['hidden_dims'],
+                              num_rnn_layers=args['num_layers'], dropout=args['dropout'], bidirectional=True, response = args['response'])
+
+    if args['model'] == "msresnet":
+        model = MSResNet(input_channel=args['input_dims'], layers=[1, 1, 1, 1], num_classes=args['nclasses'], hidden_dims=args['hidden_dims'], response = args['response'])
+
+    if args['model'] == "tempcnn":
+        model = TempCNN(input_dim=args['input_dims'], nclasses=args['nclasses'], sequence_length=args['seqlength'], hidden_dims=args['hidden_dims'], kernel_size=args['kernel_size'], response = args['response'])
+
+    elif args['model'] == "transformer":
+
+        #hidden_dims = args['hidden_dims'] # 256
+        hidden_dims = trial.suggest_int("hidden_dims", 128, 384, 128)# (name, low, high, step)
+        n_heads = args['n_heads'] # 8
+        #n_layers = args['n_layers'] # 6
+        n_layers = trial.suggest_int("n_layers", 3, 6)
+        len_max_seq = args['seqlength']
+        dropout = args['dropout']
+        d_inner = hidden_dims*4
+
+        model = TransformerEncoder(in_channels=args['input_dims'], len_max_seq=len_max_seq,
+            d_word_vec=hidden_dims, d_model=hidden_dims, d_inner=d_inner,
+            n_layers=n_layers, n_head=n_heads, d_k=hidden_dims//n_heads, d_v=hidden_dims//n_heads,
+            dropout=dropout, nclasses=args['nclasses'], response = args['response'])
+
+    if torch.cuda.is_available():
+        model = model.cuda()
+
+    pytorch_total_params = sum(p.numel() for p in model.parameters())
+    print("initialized {} model ({} parameters)".format(args['model'], pytorch_total_params))
+
+    return model

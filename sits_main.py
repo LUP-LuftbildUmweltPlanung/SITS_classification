@@ -1,8 +1,10 @@
+#import argparse
+
 from train import train
 
 args = {
     'batchsize': 256,  # batch size
-    'epochs': 150,  # number of training epochs
+    'epochs': 10,#150,  # number of training epochs
     'workers': 10,  # number of CPU workers to load the next batch
     #'data_root': '/uge_mount/data_test/',
     'data_root': '../fast_data/',
@@ -19,16 +21,16 @@ args = {
 }
 
 
-def old_hyperparameter_config(model):
+def old_hyperparameter_config(model):#,weight_decay,dropout,learning_rate):
     assert model in ["tempcnn", "transformer", "rnn", "msresnet"]
     if model == "tempcnn":
         return {
             "model": "tempcnn",
             "kernel_size": 5,
             "hidden_dims": 64,
-            "dropout": 0.5,
-            "weight_decay": 1e-6,
-            "learning_rate": 0.001
+            "dropout": 0.5,#dropout,#
+            "weight_decay": 1e-6,#weight_decay,#
+            "learning_rate": 0.001#learning_rate,#
         }
     elif model == "transformer":
         return {
@@ -36,9 +38,9 @@ def old_hyperparameter_config(model):
             "hidden_dims": 128,
             "n_heads": 4,
             "n_layers": 3,
-            "learning_rate": 0.00255410,
-            "dropout": 0,
-            "weight_decay": 0.000213,
+            "learning_rate": 0.00255410,#learning_rate,#
+            "dropout": 0,#dropout,#
+            "weight_decay": 0.000213,#weight_decay,#
             "warmup": 1000
         }
     elif model == "rnn":
@@ -46,25 +48,38 @@ def old_hyperparameter_config(model):
             "model": "rnn",
             "num_layers": 4,
             "hidden_dims": 32,
-            "learning_rate": 0.010489,
-            "dropout": 0.710883,
-            "weight_decay": 0.000371,
+            "learning_rate": 0.010489,#learning_rate,#
+            "dropout": 0.710883,#dropout,#
+            "weight_decay": 0.000371,#weight_decay,#
             "bidirectional": True
         }
     elif model == "msresnet":
         return {
             "model": "msresnet",
             "hidden_dims": 32,
-            "weight_decay": 0.000059,
-            "learning_rate": 0.000657
+            "weight_decay": 0.000059,#weight_decay,#
+            "learning_rate": 0.000657#learning_rate,#
         }
     else:
         raise ValueError("Invalid model")
 
 
-new_args = old_hyperparameter_config(args['model'])
-args.update(new_args)
+
 
 if __name__ == '__main__':
 
-    train(args)
+	#parser = argparse.ArgumentParser(description='Train.')
+	#parser.add_argument('--weight_decay', dest='accumulate', action='store_const',
+	#					const=sum, default=max,
+	#					help='sum the integers (default: find the max)')
+
+	#comm_args = parser.parse_args()
+
+	#new_args = old_hyperparameter_config(args['model'],comm_args.weight_decay,comm_args.dropout,comm_args.learning_rate)
+	new_args = old_hyperparameter_config(args['model'])
+	args.update(new_args)
+	#args['batchsize'] = comm_args.batchsize
+	print("args:")
+	print(args)
+
+	train(args)
