@@ -20,6 +20,7 @@ from tqdm import tqdm
 import glob
 import json
 import datetime
+import tempfile
 import pandas as pd
 import geopandas as gpd
 from shapely.geometry import Point
@@ -80,8 +81,8 @@ def predict(args_predict):
         args_predict3.update(hyp)
         model_path3 = args_predict3['model_path3']
         model3 = load_model(model_path3,args_predict3)
-    #preprocess_params["date_ranges"] = ['2015-01-01 2024-12-31']
-    ###save preprocessing settings for prediction
+
+    # Save preprocessing settings for prediction
     os.makedirs(f'{temp_folder}/{project_name}/FORCE', exist_ok=True)
     # List of keys you want to save
     keys_to_save = ["time_range","Interpolation","INT_DAY","Sensors","Indices","SPECTRAL_ADJUST","INTERPOLATE","ABOVE_NOISE","BELOW_NOISE","NTHREAD_READ","NTHREAD_COMPUTE","NTHREAD_WRITE","BLOCK_SIZE","band_names","start_doy_month","feature_order","thermal_time"]  # replace these with the actual keys you want to save
@@ -91,7 +92,6 @@ def predict(args_predict):
     with open(f"{temp_folder}/{project_name}/preprocess_settings.json", 'w') as file:
         json.dump(filtered_params, file, indent=4)
 
-    #subprocess.run(['sudo', 'chmod', '-R', '777', f"{Path(temp_folder).parent}"])
     subprocess.run(['sudo', 'chmod', '-R', '777', f"{Path(scripts_skel).parent}"])
     startzeit = time.time()
     if not args_predict['reference_folder']:
@@ -151,7 +151,7 @@ def predict(args_predict):
                     hwmon_p.stop()
                     print(f"##################\nMean Values Hardware Monitoring (Last Tile):\n{mean_data}\n##################")
 
-            files = glob.glob(f"{temp_folder}/{args_predict['project_name']}/FORCE/{basename}/tiles_tss/X*/predicted.tif")
+            files = glob.glob(f"{temp_folder}/{args_predict['project_name']}/FORCE/{basename}/tiles_tss/X*/predicted1.tif")
             output_filename = f"{proc_folder}/{args_predict['project_name']}/{os.path.basename(aoi.replace('.shp','.tif'))}"
             mosaic_rasters(files, output_filename)
             
@@ -239,7 +239,7 @@ def mosaic_rasters(input_pattern, output_filename):
         "height": mosaic.shape[1],
         "width": mosaic.shape[2],
         "transform": out_transform,
-        #"compress": "lzw"
+        "compress": "lzw"
     })
     if not os.path.exists(os.path.dirname(output_filename)):
         print(f"output folder doesnt exist ... creating {os.path.dirname(output_filename)}")
@@ -301,8 +301,6 @@ def load_and_resample_thermal_data(thermal_file_path, bands_data_extent, bands_d
 
         # Match each required date to a band, even if duplicated
         matched_bands = [date_to_bands[date][0] if date_to_bands[date] else None for date in required_dates]
-        print(matched_bands)
-        print(required_dates)
     # with rasterio.open(thermal_file_path) as thermal_dataset:
     #     # Get the band descriptions and map them to their indices
     #
@@ -343,6 +341,8 @@ def load_and_resample_thermal_data(thermal_file_path, bands_data_extent, bands_d
 
     return resampled_thermal_data, rasterio.transform.from_bounds(*bands_data_extent, resampled_width,
                                                                   resampled_height)
+
+
 def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None):
     bands_data = []
     timesteps = []
@@ -413,8 +413,6 @@ def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None):
     date_only = date_only.tolist()
     # turn ints into datetime.date objects
     doa_dates = [datetime.datetime.strptime(str(d), '%Y%m%d') for d in date_only]
-    #t2 = time.time()
-    #print(t2-t1)
     # New DOY calculation that resets at the beginning of each year
     # doy = []
     # for doa_date in doa_dates:
@@ -426,10 +424,7 @@ def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None):
     latest_year = max(doa_dates, key=lambda x: x.year).year
     start_date = datetime.datetime(latest_year - year, month, day)
     doy = [(doa_date - start_date).days + 1 for doa_date in doa_dates]
-    #print(len(doa_dates))
-    #print(doa_dates)
-    #print(len(doy))
-    #print(doy)
+
     # Calculate the spatial extent of bands_data using the transform
     height, width = bands_data[0][0].shape  # Assuming consistent shape for all bands
     min_x, min_y = rasterio.transform.xy(bands_data_transform, height, 0)  # Lower-left corner
@@ -448,8 +443,6 @@ def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None):
 
         # Loop over each timestep and use the resampled thermal data directly
         for t in range(len(doy)):
-            #print(f"Processing timestep {t + 1}/{len(doy)}")
-            #print(resampled_thermal_data.shape)
             # Directly assign the resampled thermal data to the thermal_grid since it's aligned
             thermal_grid[t] = resampled_thermal_data[t]
     return bands_data, doy, thermal_grid if thermal_dataset is not None else None
@@ -489,7 +482,7 @@ def predict_singlegrid(model, tiles, args_predict):
     device = next(model.parameters()).device
 
     predictions = []
-    #print(f"Predicting with Chunksize {chunksize} from {data.shape[0]}")
+
     with torch.no_grad():
         for i in tqdm(range(0, data.shape[0], chunksize), desc=f"Predicting FORCE Tile with Chunksize {chunksize}", position=0, leave=False):
             batch = data[i:i + chunksize] * normalizing_factor
@@ -498,11 +491,26 @@ def predict_singlegrid(model, tiles, args_predict):
             non_zero_mask = np.any(batch != 0, axis=(1, 2))
             doy = np.array(doy_single)
             doy = np.tile(doy, (batch.shape[0], 1))
-            cls = 1
-            if args_predict["response"] == "classification" and args_predict["probability"]:
+
+            if args_predict["response"] == "classification" and args_predict["probability"] is True:
                 cls = len(args_predict["classes_lst"])
+                dtype_out = torch.float32
+                fill_value = -9999
+            elif args_predict["response"] == "classification" and args_predict["probability"] == "top_3":
+                cls = 6
+                dtype_out = torch.uint8
+                fill_value = 255
+            elif args_predict["response"] == "classification" and args_predict["probability"] is False:
+                cls = 1
+                dtype_out = torch.uint8
+                fill_value = 255
+            else: # regression
+                cls = 1
+                dtype_out = torch.float32
+                fill_value = -9999
+
             if not np.any(non_zero_mask):
-                batch_predictions = torch.full((batch.shape[0], cls), -9999, dtype=torch.float32, device=device)
+                batch_predictions = torch.full((batch.shape[0], cls), fill_value, dtype=dtype_out, device=device)
             else:
                 batch_non_zero = batch[non_zero_mask]
                 doy_non_zero = doy[non_zero_mask]
@@ -524,10 +532,36 @@ def predict_singlegrid(model, tiles, args_predict):
                 elif norm_factor_response is not None and norm_factor_response != 0:
                     predictions_non_zero = predictions_non_zero / norm_factor_response
 
-                if args_predict["response"] == "classification" and not args_predict["probability"]:
-                    predictions_non_zero = torch.argmax(predictions_non_zero, dim=1).unsqueeze(1).float()  # Ensure 2D
+                if args_predict["response"] == "classification":
+                    if args_predict["probability"] is True:
+                        probs = torch.softmax(predictions_non_zero, dim=1)
+                        predictions_non_zero = probs
+                    elif args_predict["probability"] == "top_3":
+                        probs = torch.softmax(predictions_non_zero, dim=1)
+                        top_probs, top_classes = torch.topk(probs, k=3, dim=1)
 
-                batch_predictions = torch.full((batch.shape[0], *predictions_non_zero.shape[1:]), -9999, dtype=torch.float32, device=device)
+                        # scale probability to a value between 0-100
+                        #top_probs = torch.round(top_probs * 100)
+                        top_probs = torch.round(top_probs * 100).to(dtype_out)
+                        top_classes = top_classes.to(dtype_out)
+                        # [class1, prob1, class2, prob2, class3, prob3]
+                        predictions_non_zero = torch.empty(
+                            (probs.shape[0], 6),
+                            dtype=dtype_out,
+                            device=device
+                        )
+                        predictions_non_zero[:, 0] = top_classes[:, 0]#.to(torch.int16)
+                        predictions_non_zero[:, 1] = top_probs[:, 0]#.to(torch.int16)
+                        predictions_non_zero[:, 2] = top_classes[:, 1]#.to(torch.int16)
+                        predictions_non_zero[:, 3] = top_probs[:, 1]#.to(torch.int16)
+                        predictions_non_zero[:, 4] = top_classes[:, 2]#.to(torch.int16)
+                        predictions_non_zero[:, 5] = top_probs[:, 2]#.to(torch.int16)
+                    else:
+                        predictions_non_zero = torch.argmax(
+                            predictions_non_zero, dim=1
+                        ).unsqueeze(1).to(dtype_out)
+
+                batch_predictions = torch.full((batch.shape[0], *predictions_non_zero.shape[1:]), fill_value, dtype=predictions_non_zero.dtype, device=device)
                 batch_predictions[non_zero_mask] = predictions_non_zero
 
             predictions.append(batch_predictions.cpu())  # Move predictions back to CPU if needed
@@ -544,40 +578,39 @@ def read_tif_file(file_path):
 
 
 def reshape_and_save(predictions, tiles, args_predict):
-    # Reshape the predictions to 3000x3000
+
     num_bands = predictions.shape[1]
-    if num_bands >1:
+
+    if num_bands > 1:
         reshaped_predictions = predictions.reshape(3000, 3000, num_bands).cpu().numpy()
         reshaped_predictions = reshaped_predictions.transpose((2, 0, 1))
     else:
         reshaped_predictions = predictions.reshape(3000, 3000).cpu().numpy()
 
-    # Find one of the existing TIFF files to copy the metadata
     existing_tif_path = glob.glob(os.path.join(tiles, "*.tif"))[0]
-    if not existing_tif_path:
-        raise FileNotFoundError("No TIFF files found in the folder to copy metadata.")
 
-
-    # Read the existing TIFF file to get metadata
     with rasterio.open(existing_tif_path) as src:
-        metadata = src.meta
+        metadata = src.meta.copy()
 
-    if args_predict["response"] == "classification" and not args_predict["probability"]:
-        reshaped_predictions = reshaped_predictions.astype('uint8')
-        metadata.update(dtype=rasterio.uint8, nodata=255, count=1)
-    elif args_predict["response"] == "classification" and args_predict["probability"]:
-        metadata.update(dtype=rasterio.float32, count=num_bands)
+    if args_predict["response"] == "classification" and args_predict["probability"] is False:
+        reshaped_predictions = reshaped_predictions.astype("uint8")
+        metadata.update(dtype=rasterio.uint8, count=1, nodata=255)
+    elif args_predict["response"] == "classification" and args_predict["probability"] is True:
+        reshaped_predictions = reshaped_predictions.astype("float32")
+        metadata.update(dtype=rasterio.float32, count=num_bands, nodata=-9999)
+    elif args_predict["response"] == "classification" and args_predict["probability"] == "top_3":
+        reshaped_predictions = reshaped_predictions.astype("uint8")
+        metadata.update(dtype=rasterio.uint8, count=num_bands, nodata=255)
     else:
-        metadata.update(dtype=rasterio.float32, count=1)
+        reshaped_predictions = reshaped_predictions.astype("float32")
+        metadata.update(dtype=rasterio.float32, count=1, nodata=-9999)
 
-    # Write the predictions to a new TIFF file
     output_path = os.path.join(tiles, "predicted.tif")
-    with rasterio.open(output_path, 'w', **metadata) as dst:
+
+    with rasterio.open(output_path, "w", **metadata) as dst:
         if num_bands == 1:
-            # Write a single band
             dst.write(reshaped_predictions, 1)
         else:
-            # Iterate over each band and write
             for band in range(num_bands):
                 dst.write(reshaped_predictions[band], band + 1)
 
@@ -604,7 +637,7 @@ def load_preprocess_settings(model_name):
     return hyperparameters
 
 
-def predict_csv(model,args_predict):
+def predict_csv(model, args_predict):
 
     output_path = args_predict["reference_folder"]
     reference_folder = args_predict["reference_folder"]
@@ -632,8 +665,7 @@ def predict_csv(model,args_predict):
 
     assert len(test_ids) > 0, "No test CSV files found!"
 
-    # Prepare a DataFrame to hold all predictions
-    predictions_df = pd.DataFrame(columns=['x', 'y', 'label', 'prediction','aoi'])
+    predictions_df = pd.DataFrame()
 
     # Iterate over CSV files
     for global_idx in tqdm(test_ids, desc="Predicting test samples"):
@@ -668,31 +700,67 @@ def predict_csv(model,args_predict):
         with torch.no_grad():
             if args_predict["thermal_time_prediction"] is not None:
                 prediction = model(data, doy, thermal_data)[0]
-                #print(prediction)
             else:
                 prediction = model(data, doy)[0]
 
+            # classification
             if args_predict["response"] == "classification":
-                prediction = torch.argmax(prediction, dim=1)
-            prediction = prediction.squeeze().item()  # Assuming single prediction
-            if args_predict["norm_factor_response"] == "log10":
-                prediction = 10 ** prediction - 1  # Reverse log10(x + 1) using Python's scalar operations
-            elif args_predict["norm_factor_response"] != None:
-                prediction = prediction / (args_predict["norm_factor_response"])
+                # create column for every class and insert probability value
+                if args_predict["probability"] is True:
+                    probs = torch.softmax(prediction, dim=1).squeeze().cpu().numpy()
+                    new_row_df = {
+                        'x': row['x'],
+                        'y': row['y'],
+                        'label': pixel_df['label'].iloc[0],
+                        'aoi': row['aoi']
+                    }
+                    for i, p in enumerate(probs):
+                        new_row_df[f'prob_{i}'] = float(p)
+                elif args_predict["probability"] == "top_3":
+                    probs = torch.softmax(prediction, dim=1)
+                    top_probs, top_classes = torch.topk(probs, k=3, dim=1)
+                    top_probs = torch.round(top_probs * 100).to(torch.uint8)
+                    top_classes = top_classes.to(torch.uint8)
+                    new_row_df = {
+                        'x': row['x'],
+                        'y': row['y'],
+                        'label': pixel_df['label'].iloc[0],
+                        'pred_c1': int(top_classes[0, 0].item()),
+                        'pred_p1': int(top_probs[0, 0].item()),
+                        'pred_c2': int(top_classes[0, 1].item()),
+                        'pred_p2': int(top_probs[0, 1].item()),
+                        'pred_c3': int(top_classes[0, 2].item()),
+                        'pred_p3': int(top_probs[0, 2].item()),
+                        'aoi': row['aoi']
+                    }
+                else:
+                    pred_class = torch.argmax(prediction, dim=1).item()
+                    new_row_df = {
+                        'x': row['x'],
+                        'y': row['y'],
+                        'label': int(pixel_df['label'].iloc[0]),
+                        'prediction': int(pred_class),
+                        'aoi': row['aoi']
+                    }
+            # Regression
+            else:
+                prediction = prediction.squeeze().item()  # Assuming single prediction
+                if args_predict["norm_factor_response"] == "log10":
+                    prediction = 10 ** prediction - 1  # Reverse log10(x + 1) using Python's scalar operations
+                elif args_predict["norm_factor_response"] != None:
+                    prediction = prediction / (args_predict["norm_factor_response"])
 
-            #print(pixel_df['label'].iloc[0])
-            #print(prediction)
-
-            # Create a DataFrame for the new row you want to add
-            new_row_df = pd.DataFrame([{
-                'x': row['x'],
-                'y': row['y'],
-                'label': pixel_df['label'].iloc[0],  # Assuming label is constant
-                'prediction': prediction,
-                'aoi': row['aoi']
-            }])
+                # Create a DataFrame for the new row you want to add
+                new_row_df = pd.DataFrame([{
+                    'x': row['x'],
+                    'y': row['y'],
+                    'label': pixel_df['label'].iloc[0],  # Assuming label is constant
+                    'prediction': float(prediction),
+                    'aoi': row['aoi']
+                }])
         # Use concat to add the new row to predictions_df
-        predictions_df = pd.concat([predictions_df, new_row_df], ignore_index=True)
+        predictions_df = pd.concat([predictions_df, pd.DataFrame(new_row_df, index=[0])], ignore_index=True)
+        #predictions_df = pd.concat([predictions_df, pd.DataFrame([new_row_df])], ignore_index=True)
     # Save predictions
     predictions_df.to_csv(os.path.join(output_path, "predictions.csv"), index=False)
 
@@ -703,6 +771,6 @@ def predict_csv(model,args_predict):
         crs="EPSG:3035"  # Assuming original coordinates are in WGS84
     )
 
-    # Save to a shapefile
-    gdf.to_file(os.path.join(output_path, "predictions.shp"))
+    # save as geopackage
+    gdf.to_file(os.path.join(output_path, "predictions.gpkg"), driver="GPKG")
     return predictions_df
