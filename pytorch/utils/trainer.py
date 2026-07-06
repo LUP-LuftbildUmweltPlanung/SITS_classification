@@ -235,7 +235,7 @@ class Trainer():
                         #if self.trial.should_prune():
                             #raise optuna.exceptions.TrialPruned()
 
-                if self.epoch > self.early_stopping_smooth_period and self.check_for_early_stopping(smooth_period=self.early_stopping_smooth_period):
+                if len(self.logger.get_data().loc[self.logger.get_data()["mode"] == "valid"]) > self.early_stopping_smooth_period and self.check_for_early_stopping(smooth_period=self.early_stopping_smooth_period):
                     if not self.trial:
                         print()
                         print(f"Model did not improve in the last {self.early_stopping_smooth_period} epochs. stopping training...")
