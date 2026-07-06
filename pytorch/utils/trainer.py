@@ -15,6 +15,7 @@ import numpy as np
 from pytorch.models.ClassificationModel import ClassificationModel
 import torch.nn.functional as F
 from pytorch.utils.scheduled_optimizer import ScheduledOptim
+from pytorch.utils.hierarchical_loss import get_distance_matrix, hierarchical_nll_loss
 import copy
 from tqdm import tqdm
 import optuna
@@ -90,6 +91,11 @@ class Trainer():
             self.class_weights = self._compute_class_weights()
         else:
             self.class_weights = None
+
+        #if self.response == "classification":
+        #    self.distance_matrix = get_distance_matrix(nclasses=self.nclasses)
+        #else:
+        #    self.distance_matrix = None
 
 
     def _compute_class_weights(self):
@@ -176,7 +182,7 @@ class Trainer():
                         #if self.trial.should_prune():
                             #raise optuna.exceptions.TrialPruned()
 
-                if self.epoch > self.early_stopping_smooth_period and self.check_for_early_stopping(smooth_period=self.early_stopping_smooth_period):
+                if len(self.logger.get_data().loc[self.logger.get_data()["mode"] == "valid"])  > self.early_stopping_smooth_period and self.check_for_early_stopping(smooth_period=self.early_stopping_smooth_period):
                     if not self.trial:
                         print()
                         print(f"Model did not improve in the last {self.early_stopping_smooth_period} epochs. stopping training...")
@@ -202,7 +208,12 @@ class Trainer():
         log = self.logger.get_data()
         log = log.loc[log["mode"] == "valid"]
 
-        early_stopping_condition = log["loss"].diff()[-smooth_period:].mean() > 0
+        if self.response == "classification":
+            metric = "mean_f1" if self.validation_metric == "f1" else "accuracy"
+            early_stopping_condition = log[metric].diff()[-smooth_period:].mean() < 0
+        else:
+            metric = "rmse"
+            early_stopping_condition = log[metric].diff()[-smooth_period:].mean() > 0
 
         if early_stopping_condition:
             self.not_improved_epochs += 1
@@ -257,13 +268,17 @@ class Trainer():
                 logprobabilities, deltas, pts, budget = self.model.forward(inputs.transpose(1, 2), doy)
             else:
                 logprobabilities, deltas, pts, budget = self.model.forward(inputs.transpose(1,2))
-            #print(inputs.transpose(1,2))
-            #print(self.model(inputs.transpose(1,2))[0])
+
             if self.response == "classification":
                 if self.use_class_weights in ["train", "valid"]:
                     loss = F.nll_loss(logprobabilities, targets, weight=self.class_weights)
                 else:
                     loss = F.nll_loss(logprobabilities, targets)
+                # hierarchical loss
+                #if self.use_class_weights in ["train", "both"]:
+                #    loss = hierarchical_nll_loss(logprobabilities, targets, self.distance_matrix, class_weights=self.class_weights)
+                #else:
+                #    loss = hierarchical_nll_loss(logprobabilities, targets, self.distance_matrix, class_weights=None)
             else:
                 loss = F.mse_loss(logprobabilities.squeeze(1),targets)
                 #loss = F.huber_loss(logprobabilities.squeeze(1), targets, delta=10)
@@ -279,14 +294,11 @@ class Trainer():
                 loss=loss,
             )
 
-
             if isinstance(self.optimizer,ScheduledOptim):
                 self.optimizer.step_and_update_lr()
             else:
                 self.optimizer.step()
 
-
-            #print("Shapes:", targets.shape, prediction.shape)
             if self.response == "classification":
                 prediction = self.model.predict(logprobabilities)
                 stats = metric.add(stats)
@@ -360,6 +372,11 @@ class Trainer():
                         loss = F.nll_loss(logprobabilities, targets, weight=self.class_weights)
                     else:
                         loss = F.nll_loss(logprobabilities, targets)
+                    # hierarchical loss
+                    #if self.use_class_weights == "both":
+                    #    loss = hierarchical_nll_loss(logprobabilities, targets, self.distance_matrix, class_weights=self.class_weights)
+                    #else:
+                    #    loss = hierarchical_nll_loss(logprobabilities, targets, self.distance_matrix, class_weights=None)
                 else:
                     loss = F.mse_loss(logprobabilities.squeeze(1),targets)
                     #loss = F.huber_loss(logprobabilities.squeeze(1),targets,delta=10)
@@ -372,7 +389,6 @@ class Trainer():
                 stats = dict(
                     loss=loss,
                 )
-
 
                 if self.response == "classification":
                     prediction = self.model.predict(logprobabilities)
