@@ -150,7 +150,7 @@ def force_class_pre(preprocess_params,aoi):
 
     X_TILES, Y_TILES = extract_coordinates(f"{temp_folder}/{project_name}/FORCE/{basename}/tile_extent.txt")
 
-    return X_TILES, Y_TILES
+    return X_TILES, Y_TILES, aoi
 
 def force_class(preprocess_params, aoi, DATE_RANGE, X_TILE_RANGE, Y_TILE_RANGE):
     force_dir = f"{preprocess_params['force_dir']}:{preprocess_params['force_dir']}"
