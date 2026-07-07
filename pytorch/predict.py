@@ -132,22 +132,21 @@ def predict(args_predict):
         for aoi,DATE_RANGE in zip(preprocess_params["aois"], preprocess_params["date_ranges"]):
             print(f"INFERENCE FOR {aoi} WITHIN TIME RANGE {DATE_RANGE}")
 
-            #X_TILES, Y_TILES, aoi = force_class_pre(preprocess_params, aoi)
-            from force.force_class_utils_inference import extract_coordinates
-            X_TILES, Y_TILES = extract_coordinates("/uge_mount/Freddy/process/temp/test_changes6/FORCE/test.shp/tile_extent.txt")
+            X_TILES, Y_TILES, aoi = force_class_pre(preprocess_params, aoi)
+
             for idx, (X_TILE, Y_TILE) in enumerate(tqdm(zip(X_TILES, Y_TILES), total=len(X_TILES), desc="Overall Progress (Processing FORCE Tiles)", position=0, leave=True)):
 
                 basename = os.path.basename(aoi)
                 args_predict['folder_path'] = f"{temp_folder}/{args_predict['project_name']}/FORCE/{basename}/tiles_tss/X00{X_TILE}_Y00{Y_TILE}"
 
-                #if os.path.exists(args_predict['folder_path']):
-                #    continue
+                if os.path.exists(args_predict['folder_path']):
+                    continue
 
                 last_iteration = (idx == len(X_TILES) - 1)
-                #force_class(preprocess_params, aoi, DATE_RANGE, X_TILE, Y_TILE)
+                force_class(preprocess_params, aoi, DATE_RANGE, X_TILE, Y_TILE)
 
-                #if not os.path.exists(args_predict['folder_path']):
-                #    continue
+                if not os.path.exists(args_predict['folder_path']):
+                    continue
 
                 if last_iteration:
                     # create hw_monitor output dir if it doesn't exist
