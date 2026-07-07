@@ -132,21 +132,22 @@ def predict(args_predict):
         for aoi,DATE_RANGE in zip(preprocess_params["aois"], preprocess_params["date_ranges"]):
             print(f"INFERENCE FOR {aoi} WITHIN TIME RANGE {DATE_RANGE}")
 
-            X_TILES, Y_TILES, aoi = force_class_pre(preprocess_params, aoi)
-
+            #X_TILES, Y_TILES, aoi = force_class_pre(preprocess_params, aoi)
+            from force.force_class_utils_inference import extract_coordinates
+            X_TILES, Y_TILES = extract_coordinates("/uge_mount/Freddy/process/temp/test_changes6/FORCE/test.shp/tile_extent.txt")
             for idx, (X_TILE, Y_TILE) in enumerate(tqdm(zip(X_TILES, Y_TILES), total=len(X_TILES), desc="Overall Progress (Processing FORCE Tiles)", position=0, leave=True)):
 
                 basename = os.path.basename(aoi)
                 args_predict['folder_path'] = f"{temp_folder}/{args_predict['project_name']}/FORCE/{basename}/tiles_tss/X00{X_TILE}_Y00{Y_TILE}"
 
-                if os.path.exists(args_predict['folder_path']):
-                    continue
+                #if os.path.exists(args_predict['folder_path']):
+                #    continue
 
                 last_iteration = (idx == len(X_TILES) - 1)
-                force_class(preprocess_params, aoi, DATE_RANGE, X_TILE, Y_TILE)
+                #force_class(preprocess_params, aoi, DATE_RANGE, X_TILE, Y_TILE)
 
-                if not os.path.exists(args_predict['folder_path']):
-                    continue
+                #if not os.path.exists(args_predict['folder_path']):
+                #    continue
 
                 if last_iteration:
                     # create hw_monitor output dir if it doesn't exist
@@ -380,114 +381,86 @@ def load_and_resample_thermal_data(thermal_file_path, bands_data_extent, bands_d
                                                                   resampled_height)
 
 
-def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None):
-    bands_data = []
-    timesteps = []
-    # print(folder_path)
-    for band in order:
-        # Find the file that matches the pattern
+def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None, window=None):
+    """
+    Reads all bands directly into a preallocated array.
+    Return value: bands_data with shape [num_bands, T, H, W]
+    """
+    bands_data = None
+    bands_data_transform = None
+    bands_data_res = None
+    timestamp = None
+    src_dtype = None
+
+    for i, band in enumerate(order):
         file_pattern = os.path.join(folder_path, f"*{band}_*.tif")
         file_list = glob.glob(file_pattern)
 
         if len(file_list) == 0:
             raise FileNotFoundError(f"No file found for pattern {file_pattern}")
 
-        # Assuming there's only one file per pattern
         file_path = file_list[0]
+
         with rasterio.open(file_path) as src:
-            # Read all bands from the TIFF file
-            band_data = src.read()
-            band_data[band_data == -9999] = 0
-            bands_data.append(band_data)
+            if bands_data is None:
+                # Allocate once, when shape and data type is known
+                src_dtype = src.dtypes[0]
+                if window is not None:
+                    h, w = int(window.height), int(window.width)
+                else:
+                    h, w = src.height, src.width
 
-            # Capture transform and resolution for bands_data
-            bands_data_transform = src.transform
-            bands_data_res = src.res[0]  # Assuming square pixels, use the first value for resolution
+                bands_data = np.empty((len(order), src.count, h, w), dtype=src_dtype)
+                bands_data_transform = (
+                    src.window_transform(window) if window is not None else src.transform
+                )
+                bands_data_res = src.res[0]
 
-    with rasterio.open(file_path) as src:
-        timestamp = src.descriptions  # Assuming you need the first description for DOY
+            # Read directly into the target "slab" for every band - o intermediate array
+            if window is not None:
+                src.read(out=bands_data[i], window=window)
+            else:
+                src.read(out=bands_data[i])
 
-    #doa_dates = [datetime.datetime.strptime(str(doa[:8]), '%Y%m%d') for doa in timestamp]
+            bands_data[i][bands_data[i] == -9999] = 0
 
-    # # Step 1: Convert to date-only values (e.g., 20250804)
-    # doa_dates = [datetime.datetime.strptime(str(doa[:8]), '%Y%m%d') for doa in timestamp]
-    #
-    # # Step 2: Find duplicate date indices
-    # seen = {}
-    # duplicate_indices = []
-    # timestamp = list(timestamp)
-    #
-    # for idx, date in enumerate(doa_dates):
-    #     if date in seen:
-    #         duplicate_indices.append(idx)
-    #     else:
-    #         seen[date] = idx
-    #
-    # if len(duplicate_indices) > 0:
-    #     print("Dublicate timestamps detected ... reducing to distinct daily values ...")
-    #     # Step 3: Remove duplicates
-    #     # Remove from doa_dates and timestamp
-    #     for idx in sorted(duplicate_indices, reverse=True):
-    #         del doa_dates[idx]
-    #         del timestamp[idx]
-    #     # Remove corresponding layers from bands_data (along axis 0)
-    #     bands_data = np.delete(bands_data, duplicate_indices, axis=1)
+            if i == len(order) - 1:
+                timestamp = src.descriptions
 
-    #t1 = time.time()
-    # 1) Vectorized “YYYYMMDD” integer conversion
-    #    — no datetime.strptime, no np.char.substr
+    # Vectorized “YYYYMMDD” integer conversion
     date_only = np.fromiter((int(ts[:8]) for ts in timestamp), dtype=np.int32, count=len(timestamp))
-    #    → array([20220610, 20220610, 20220611, …], dtype=int32)
-    # 2) Find the first index of each unique day
     _, first_idx, counts = np.unique(date_only, return_index=True, return_counts=True)
+
     if counts.max() > 1:
         print("Duplicate timestamps detected … reducing to distinct daily values …")
-        # 3) Sort to preserve original order, then filter everything
         keep = np.sort(first_idx)
-        date_only = date_only[keep]  # e.g. array([20220610, 20220611, …])
-        bands_data = [bd[keep] for bd in bands_data]  # filter along axis-0
-    # 4) (Optional) if you really need a plain Python list of ints:
+        date_only = date_only[keep]
+        bands_data = bands_data[:, keep, :, :]   # entlang T-Achse filtern (jetzt Achse 1)
+
     date_only = date_only.tolist()
-    # turn ints into datetime.date objects
     doa_dates = [datetime.datetime.strptime(str(d), '%Y%m%d') for d in date_only]
-    # New DOY calculation that resets at the beginning of each year
-    # doy = []
-    # for doa_date in doa_dates:
-    #     year_start_date = datetime.datetime(doa_date.year, 1, 1)  # First day of the year for the current date
-    #     doy_value = (doa_date - year_start_date).days + 1
-    #     #print(doy_value)
-    #     doy.append(doy_value)
 
     latest_year = max(doa_dates, key=lambda x: x.year).year
     start_date = datetime.datetime(latest_year - year, month, day)
     doy = [(doa_date - start_date).days + 1 for doa_date in doa_dates]
 
-    # Calculate the spatial extent of bands_data using the transform
-    height, width = bands_data[0][0].shape  # Assuming consistent shape for all bands
-    min_x, min_y = rasterio.transform.xy(bands_data_transform, height, 0)  # Lower-left corner
-    max_x, max_y = rasterio.transform.xy(bands_data_transform, 0, width)  # Upper-right corner
+    # Compute spatial extent
+    num_bands_out, T, height, width = bands_data.shape
+    min_x, min_y = rasterio.transform.xy(bands_data_transform, height, 0)
+    max_x, max_y = rasterio.transform.xy(bands_data_transform, 0, width)
     bands_data_extent = (min_x, min_y, max_x, max_y)
 
-    # If thermal_file_path is provided, extract thermal data for each pixel and timestep
+    thermal_grid = None
     if thermal_dataset is not None:
-        # Load and resample the thermal data to match the spatial extent and resolution of bands_data
         resampled_thermal_data, resampled_transform = load_and_resample_thermal_data(
             thermal_dataset, bands_data_extent, bands_data_res, doa_dates
         )
+        thermal_grid = resampled_thermal_data.astype(np.float32, copy=False)
 
-        # Initialize the thermal_grid to hold the thermal values [timesteps][height][width]
-        thermal_grid = np.zeros((len(doy), height, width), dtype=np.float32)
-
-        # Loop over each timestep and use the resampled thermal data directly
-        for t in range(len(doy)):
-            # Directly assign the resampled thermal data to the thermal_grid since it's aligned
-            thermal_grid[t] = resampled_thermal_data[t]
-    return bands_data, doy, thermal_grid if thermal_dataset is not None else None
+    return bands_data, doy, thermal_grid
 
 
 def predict_singlegrid(model, tiles, args_predict):
-    #print(f"Preprocessing the Data for Prediction ...")
-    # Read TIFF files
     order = args_predict["feature_order"]
     normalizing_factor = args_predict["norm_factor_features"]
     chunksize = args_predict["chunksize"]
@@ -495,25 +468,22 @@ def predict_singlegrid(model, tiles, args_predict):
     month = int(args_predict['time_range'][1].split('-')[0])
     day = int(args_predict['time_range'][1].split('-')[1])
     thermal_dataset = args_predict["thermal_time_prediction"]
+
+    # data is now returned directly as [num_bands, T, H, W] — no np.stack required
+    data, doy_single, thermal = read_tif_files(tiles, order, year, month, day, thermal_dataset)
+
+    num_bands, seq_len, height, width = data.shape
+    XY = height * width
+
     if thermal_dataset is not None:
-        data, doy_single, thermal = read_tif_files(tiles, order, year, month, day, thermal_dataset)
-        data = np.stack(data, axis=1)
-        data_thermal = np.stack(thermal, axis=0)
-        # Reshape data for PyTorch [sequence length, number of bands, height, width]
-        seq_len, num_bands, height, width = data.shape
-        XY = height * width
-        data_thermal = data_thermal.reshape(seq_len, XY)
-        data_thermal = np.transpose(data_thermal, (1, 0))
-    else:
-        # Stack the bands and perform initial reshape in NumPy
-        data, doy_single, thermal = read_tif_files(tiles, order, year, month, day, thermal_dataset)
-        data = np.stack(data, axis=1)
-        # Reshape data for PyTorch [sequence length, number of bands, height, width]
-        seq_len, num_bands, height, width = data.shape
-        XY = height * width
-    data = data.reshape(seq_len, num_bands, XY)
-    # Reorder dimensions for PyTorch [XY, number of bands, sequence length] using NumPy
-    data = np.transpose(data, (2, 1, 0))
+        # thermal dataset is already [T, H, W]; no np.stack is needed
+        data_thermal = thermal.reshape(seq_len, XY)
+        data_thermal = np.transpose(data_thermal, (1, 0))  # -> [XY, T]
+
+    # [num_bands, T, H, W] -> [num_bands, T, XY]
+    data = data.reshape(num_bands, seq_len, XY)
+    # -> [XY, num_bands, T]
+    data = np.transpose(data, (2, 0, 1))
 
     # Move model to the appropriate device
     device = next(model.parameters()).device
