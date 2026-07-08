@@ -102,8 +102,8 @@ def force_class_pre(preprocess_params,aoi):
 
     shutil.copy(f"{force_skel}/datacube-definition.prj",f"{temp_folder}/{project_name}/FORCE/{basename}/datacube-definition.prj")
 
-    cmd = f"sudo docker run -v {local_dir} -v {force_dir} davidfrantz/force " \
-           f"force-tile-extent {aoi} {force_skel} {temp_folder}/{project_name}/FORCE/{basename}/tile_extent.txt"
+    cmd = f"sudo docker run -v {local_dir} -v {force_dir} davidfrantz/force:latest " \
+           f"force-tile-extent {aoi} -d {force_skel} -a {temp_folder}/{project_name}/FORCE/{basename}/tile_extent.txt"
 
     if preprocess_params["hold"] == True:
         subprocess.run(['xterm','-hold','-e', cmd], stderr=subprocess.DEVNULL)
@@ -118,7 +118,7 @@ def force_class_pre(preprocess_params,aoi):
     subprocess.run(['sudo', 'chmod', '-R', '777', f"{mask_folder}"])
 
     shutil.copy(f"{force_skel}/datacube-definition.prj",f"{mask_folder}/{project_name}/{basename}/datacube-definition.prj")
-    cmd = f"sudo docker run -v {local_dir} davidfrantz/force " \
+    cmd = f"sudo docker run -v {local_dir} davidfrantz/force:latest " \
           f"force-cube -o {mask_folder}/{project_name}/{basename} " \
           f"{aoi}"
 
@@ -129,7 +129,7 @@ def force_class_pre(preprocess_params,aoi):
     subprocess.run(['sudo','chmod','-R','777',f"{mask_folder}/{project_name}/{basename}"])
 
     ###mask mosaic
-    cmd = f"sudo docker run -v {local_dir} davidfrantz/force " \
+    cmd = f"sudo docker run -v {local_dir} davidfrantz/force:latest " \
           f"force-mosaic {mask_folder}/{project_name}/{basename}"
 
     if preprocess_params["hold"] == True:
@@ -168,6 +168,13 @@ def force_class(preprocess_params, aoi, DATE_RANGE, X_TILE_RANGE, Y_TILE_RANGE):
     elif preprocess_params["Interpolation"] == True:
         OUTPUT_TSS = 'FALSE'  ## Classification based on TSS just possible for Transformer
         OUTPUT_TSI = 'TRUE'  ## Classification based on TSI possible for Transformer, TempCNN, , LSTM, MSResnet
+
+    tsa_param = f"{temp_folder}/{project_name}/FORCE/{basename}/tsa.prm"
+    param_cmd = (
+        f'sudo docker run -v {local_dir} -v {force_dir} -u "$(id -u):$(id -g)" '
+        f'davidfrantz/force:latest force-parameter {tsa_param} TSA'
+    )
+    subprocess.run(['bash', '-lc', param_cmd], check=True)
     # Define replacements
     replacements = {
         # INPUT/OUTPUT DIRECTORIES
@@ -203,12 +210,12 @@ def force_class(preprocess_params, aoi, DATE_RANGE, X_TILE_RANGE, Y_TILE_RANGE):
         f'OUTPUT_TSI = FALSE':f'OUTPUT_TSI = {OUTPUT_TSI}',
     }
     # Replace parameters in the file
-    shutil.copy(f"{scripts_skel}/TSA_NoCom.prm", f"{temp_folder}/{project_name}/FORCE/{basename}/tsa.prm")
+    #shutil.copy(f"{scripts_skel}/TSA_NoCom.prm", f"{temp_folder}/{project_name}/FORCE/{basename}/tsa.prm")
     replace_parameters(f"{temp_folder}/{project_name}/FORCE/{basename}/tsa.prm", replacements)
 
     subprocess.run(['sudo','chmod','-R','777',f"{temp_folder}/{project_name}/FORCE/{basename}"])
 
-    cmd = f"sudo docker run -it -v {local_dir} -v {force_dir} davidfrantz/force " \
+    cmd = f"sudo docker run -it -v {local_dir} -v {force_dir} davidfrantz/force:latest " \
           f"force-higher-level {temp_folder}/{project_name}/FORCE/{basename}/tsa.prm"
 
     if preprocess_params["hold"] == True:
