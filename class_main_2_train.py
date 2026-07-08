@@ -12,10 +12,10 @@ from pytorch.train import train_init
 
 #FORCE
 preprocess_params = {
-    "project_name": "test_mlflow_embedding_models", #Project Name that will be the name of output folder in temp & result subfolder
-    "process_folder": "/rvt_mount/process", # Folder where Data and Results will be processed (will be created if not existing)
+    "project_name": "atest_force_latest_classification", #Project Name that will be the name of output folder in temp & result subfolder
+    "process_folder": "/drive_mount/process", # Folder where Data and Results will be processed (will be created if not existing)
     #"aois": glob.glob(f"/rvt_mount/3DTests/data/deadwood/final_training/*.shp"),## reference points shape as single file or file list ## should have YYYY in name
-    "aois": glob.glob(f"/rvt_mount/3DTests/data/deadwood/test/ref_dataset_class_2022.shp"),
+    "aois": glob.glob(f"/drive_mount/data_germany/classification_data/ref_dataset_class_2022_mod.shp"),
 
     "years": None,  ###Oberservation Year (last year of the timeseries, e. g. [2025]), that should be defined for every Point Shapefile - if "None" Years will be extracted from aoi FileName YYYY
     "time_range": ["1", "07-01"],  # [time_range in years, start and end MM-DD for timeseries]
@@ -28,18 +28,18 @@ preprocess_params = {
     ########Advanced Parameters################
     ###########################################
     "force_dir": "/force", # mount directory for FORCE-Datacube - should look like /force_mount/FORCE/C1/L2/..
-    "thermal_time": "/rvt_mount/3DTests/data/deadwood/concatenated_gdd_start20150101_end20250630_3035.tif", #set None if not using, take care of starting date from gdd -> class_run.py def(calculate_band_index)
-    "hold": False,  # if True, FORCE cmd must be closed manually ## recommended for debugging FORCE
+    "thermal_time": "/drive_mount/data_germany/classification_data/concatenated_gdd_start20150101_end20250630_3035.tif", #set None if not using, take care of starting date from gdd -> class_run.py def(calculate_band_index)
+    "hold": True,  # if True, FORCE cmd must be closed manually ## recommended for debugging FORCE
     "Sensors": "SEN2A SEN2B",  # LND04 LND05 LND07 LND08 LND09 SEN2A SEN2B,
-    "Indices": "BLUE GREEN RED NIR SWIR1 SWIR2 RE1 RE2 RE3 BNIR", # Type: Character list. Valid values: {BLUE,GREEN,RED,NIR,SWIR1,SWIR2,RE1,RE2,RE3,BNIR,NDVI,EVI,NBR,NDTI,ARVI,SAVI,SARVI,TC-BRIGHT,TC-GREEN,TC-WET,TC-DI,NDBI,NDWI,MNDWI,NDMI,NDSI,SMA,kNDVI,NDRE1,NDRE2,CIre,NDVIre1,NDVIre2,NDVIre3,NDVIre1n,NDVIre2n,NDVIre3n,MSRre,MSRren,CCI},
+    "Indices": "BLUE GREEN RED NIR SWIR1 SWIR2 REDEDGE1 REDEDGE2 REDEDGE3 BROADNIR", # Type: Character list. Valid values: {BLUE,GREEN,RED,NIR,SWIR1,SWIR2,RE1,RE2,RE3,BNIR,NDVI,EVI,NBR,NDTI,ARVI,SAVI,SARVI,TC-BRIGHT,TC-GREEN,TC-WET,TC-DI,NDBI,NDWI,MNDWI,NDMI,NDSI,SMA,kNDVI,NDRE1,NDRE2,CIre,NDVIre1,NDVIre2,NDVIre3,NDVIre1n,NDVIre2n,NDVIre3n,MSRre,MSRren,CCI},
     "SPECTRAL_ADJUST": "FALSE", # spectral adjustment will be necessary by using Sentinel 2 & Landsat together
     "INTERPOLATE": 'RBF',  # NONE,LINEAR,MOVING,RBF,HARMONIC ## Just necessary if OUPUT_TSI == True
     "ABOVE_NOISE": 3, # noise filtering in spectral values above 3 x std
     "BELOW_NOISE": 1, # get back values from qai masking below single std
     #Streaming Mechnism FORCE
     "NTHREAD_READ": 7,  # 4,
-    "NTHREAD_COMPUTE": 9,  # 11,
-    "NTHREAD_WRITE": 3,  # 2,
+    "NTHREAD_COMPUTE": 12,  # 11,
+    "NTHREAD_WRITE": 6,  # 2,
     "BLOCK_SIZE": 3000,
     ############################################################
     #################Data Splitting#############################
@@ -47,7 +47,7 @@ preprocess_params = {
     'split_method': "user_defined",  # "user_defined": every shapefile must have "train", "val" or "test" in file name, "random": random split into train, val and test, "random_test": random split intop train, test, "no_split": no split (note: if 'final_training = False' and split_method = random_test OR no_split data will be splitted random into train, val)
     'split_ratio': 0.8,  # split ratio for training, other part is validation/test # only used if split_method = random
     "seed": 42,  # seed for train validation split
-    "feature_order": ["BLU", "GRN", "RED", "NIR", "SW1", "SW2", "RE1", "RE2", "RE3", "BNR"], # feature order related to FORCE output [x.split('_')[-2]] --> naming convention e.g.: 2022-2023_001-365_HL_TSA_SEN2L_SW2_TSS.tif
+    "feature_order": ["BLUE","GREEN","RED","NIR","SWIR1","SWIR2","REDEDGE1","REDEDGE2","REDEDGE3","BROADNIR"],# "RE1", "RE2", "RE3", "BNR"], # feature order related to FORCE output [x.split('_')[-2]] --> naming convention e.g.: 2022-2023_001-365_HL_TSA_SEN2L_SW2_TSS.tif
     "start_doy_month": None, ### Define start date [YYYY-MM-DD], If "None" DOY will be starting from individual timeseries start
 }
 
@@ -79,4 +79,4 @@ args_train = {
 
 if __name__ == '__main__':
     force_sample(preprocess_params) # splits for single domain then goes to next
-    train_init(args_train, preprocess_params)
+    #train_init(args_train, preprocess_params)
