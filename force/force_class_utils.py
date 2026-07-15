@@ -131,8 +131,8 @@ def force_class(preprocess_params):
 
         shutil.copy(f"{force_skel}/datacube-definition.prj",f"{temp_folder}/{project_name}/FORCE/{basename}/datacube-definition.prj")
 
-        cmd = f"sudo docker run -v {local_dir} -v {force_dir} davidfrantz/force " \
-               f"force-tile-extent {aoi} {force_skel} {temp_folder}/{project_name}/FORCE/{basename}/tile_extent.txt"
+        cmd = f"sudo docker run -v {local_dir} -v {force_dir} davidfrantz/force:latest " \
+               f"force-tile-extent {aoi} -d {force_skel} -a {temp_folder}/{project_name}/FORCE/{basename}/tile_extent.txt"
 
         if preprocess_params["hold"] == True:
             subprocess.run(['xterm','-hold','-e', cmd])
@@ -147,7 +147,7 @@ def force_class(preprocess_params):
         subprocess.run(['sudo', 'chmod', '-R', '777', f"{mask_folder}"])
 
         shutil.copy(f"{force_skel}/datacube-definition.prj",f"{mask_folder}/{project_name}/{basename}/datacube-definition.prj")
-        cmd = f"sudo docker run -v {local_dir} davidfrantz/force " \
+        cmd = f"sudo docker run -v {local_dir} davidfrantz/force:latest " \
               f"force-cube -o {mask_folder}/{project_name}/{basename} " \
               f"{aoi}"
 
@@ -158,7 +158,7 @@ def force_class(preprocess_params):
         subprocess.run(['sudo','chmod','-R','777',f"{mask_folder}/{project_name}/{basename}"])
 
         ###mask mosaic
-        cmd = f"sudo docker run -v {local_dir} davidfrantz/force " \
+        cmd = f"sudo docker run -v {local_dir} davidfrantz/force:latest " \
               f"force-mosaic {mask_folder}/{project_name}/{basename}"
 
         if preprocess_params["hold"] == True:
@@ -175,7 +175,14 @@ def force_class(preprocess_params):
 
         shutil.copy(f"{force_skel}/datacube-definition.prj",f"{temp_folder}/{project_name}/FORCE/{basename}/datacube-definition.prj")
         shutil.copy(f"{force_skel}/datacube-definition.prj",f"{temp_folder}/{project_name}/FORCE/{basename}/tiles_tss/datacube-definition.prj")
-        shutil.copy(f"{scripts_skel}/TSA_NoCom.prm", f"{temp_folder}/{project_name}/FORCE/{basename}/tsa.prm")
+        #shutil.copy(f"{scripts_skel}/TSA_NoCom.prm", f"{temp_folder}/{project_name}/FORCE/{basename}/tsa.prm")
+
+        tsa_param = f"{temp_folder}/{project_name}/FORCE/{basename}/tsa.prm"
+        param_cmd = (
+            f'sudo docker run -v {local_dir} -v {force_dir} -u "$(id -u):$(id -g)" '
+            f'davidfrantz/force:latest force-parameter {tsa_param} TSA'
+        )
+        subprocess.run(['bash', '-lc', param_cmd], check=True)
 
 
         X_TILE_RANGE, Y_TILE_RANGE = extract_coordinates(f"{temp_folder}/{project_name}/FORCE/{basename}/tile_extent.txt")
@@ -195,9 +202,12 @@ def force_class(preprocess_params):
             # PROCESSING EXTENT AND RESOLUTION
             f'X_TILE_RANGE = 0 0':f'X_TILE_RANGE = {X_TILE_RANGE}',
             f'Y_TILE_RANGE = 0 0':f'Y_TILE_RANGE = {Y_TILE_RANGE}',
+            f'STREAMING = TRUE': f'STREAMING = FALSE',
+            f'TARGET_SENSOR = LNDLG': f'TARGET_SENSOR = SEN2L',
+            f'CHUNK_SIZE = 0 0': f'CHUNK_SIZE = 3000 3000',
             f'BLOCK_SIZE = 0':f'BLOCK_SIZE = {preprocess_params["BLOCK_SIZE"]}',
             # SENSOR ALLOW-LIST
-            f'SENSORS = LND08 LND09 SEN2A SEN2B':f'SENSORS = {preprocess_params["Sensors"]}',
+            f'SENSORS = LND08 LND09 SEN2A SEN2B SEN2C':f'SENSORS = {preprocess_params["Sensors"]}',
             f'SPECTRAL_ADJUST = FALSE':f'SPECTRAL_ADJUST = {preprocess_params["SPECTRAL_ADJUST"]}',
             # QAI SCREENING
             f'SCREEN_QAI = NODATA CLOUD_OPAQUE CLOUD_BUFFER CLOUD_CIRRUS CLOUD_SHADOW SNOW SUBZERO SATURATION':f'SCREEN_QAI = NODATA CLOUD_OPAQUE CLOUD_BUFFER CLOUD_CIRRUS CLOUD_SHADOW SNOW SUBZERO SATURATION',
@@ -206,7 +216,7 @@ def force_class(preprocess_params):
             # PROCESSING TIMEFRAME
             f'DATE_RANGE = 2010-01-01 2019-12-31':f'DATE_RANGE = {DATE_RANGE}',
             # SPECTRAL INDEX
-            f'INDEX = NDVI EVI NBR':f'INDEX = {preprocess_params["Indices"]}',
+            f'INDEX = NDVI EVI NBR RED NIR':f'INDEX = {preprocess_params["Indices"]}',
             f'OUTPUT_TSS = FALSE':f'OUTPUT_TSS = {OUTPUT_TSS}',
             # INTERPOLATION PARAMETERS
             f'INTERPOLATE = RBF':f'INTERPOLATE = {preprocess_params["INTERPOLATE"]}',
@@ -218,7 +228,7 @@ def force_class(preprocess_params):
 
         subprocess.run(['sudo','chmod','-R','777',f"{temp_folder}/{project_name}/FORCE/{basename}"])
 
-        cmd = f"sudo docker run -it -v {local_dir} -v {force_dir} davidfrantz/force " \
+        cmd = f"sudo docker run -it -v {local_dir} -v {force_dir} davidfrantz/force:latest " \
               f"force-higher-level {temp_folder}/{project_name}/FORCE/{basename}/tsa.prm"
 
         if preprocess_params["hold"] == True:
@@ -255,8 +265,14 @@ def force_class(preprocess_params):
                 y_c = int(t_name[9:11])
 
                 basename = os.path.basename(aoi)
-                shutil.copy(f"{scripts_skel}/SAMPLE_NoCom.prm", f"{temp_folder}/{project_name}/FORCE/{basename}/sample_X00{x_c}_Y00{y_c}.prm")
+                #shutil.copy(f"{scripts_skel}/SAMPLE_NoCom.prm", f"{temp_folder}/{project_name}/FORCE/{basename}/sample_X00{x_c}_Y00{y_c}.prm")
 
+                tsa_param = f"{temp_folder}/{project_name}/FORCE/{basename}/sample_X00{x_c}_Y00{y_c}.prm"
+                param_cmd = (
+                    f'sudo docker run -v {local_dir} -v {force_dir} -u "$(id -u):$(id -g)" '
+                    f'davidfrantz/force:latest force-parameter {tsa_param} SMP'
+                )
+                subprocess.run(['bash', '-lc', param_cmd], check=True)
 
                 X_TILE_RANGE, Y_TILE_RANGE = extract_coordinates(f"{temp_folder}/{project_name}/FORCE/{basename}/tile_extent.txt")
                 # Define replacements
@@ -275,9 +291,12 @@ def force_class(preprocess_params):
                     # PROCESSING EXTENT AND RESOLUTION
                     f'X_TILE_RANGE = 0 0':f'X_TILE_RANGE = {x_c} {x_c}',
                     f'Y_TILE_RANGE = 0 0':f'Y_TILE_RANGE = {y_c} {y_c}',
+                    f'STREAMING = TRUE': f'STREAMING = FALSE',
+                    f'CHUNK_SIZE = 0 0': f'CHUNK_SIZE = 3000 3000',
                     f'BLOCK_SIZE = 0':f'BLOCK_SIZE = {preprocess_params["BLOCK_SIZE"]}',
                     f'FEATURE_NODATA = -9999':f'FEATURE_NODATA = -9999',
                     f'FEATURE_EXCLUDE = FALSE':f'FEATURE_EXCLUDE = FALSE',
+                    f'TARGET_SENSOR = LNDLG': f'TARGET_SENSOR = SEN2L',
                     # SAMPLING
                     f'FILE_POINTS = NULL':f'FILE_POINTS = {aoi.replace(".shp",".csv")}',
                     f'FILE_SAMPLE = NULL':f'FILE_SAMPLE = {temp_folder}/{project_name}/FORCE/{basename}/tiles_tss/features_X00{x_c}_Y00{y_c}.txt',
@@ -293,7 +312,7 @@ def force_class(preprocess_params):
                 tif_file = glob.glob(f"{temp_folder}/{project_name}/FORCE/{basename}/tiles_tss/X00{x_c}_Y00{y_c}")[0]
                 replace_parameters_feature(f"{temp_folder}/{project_name}/FORCE/{basename}/sample_X00{x_c}_Y00{y_c}.prm", tif_file, preprocess_params["feature_order"])
 
-                cmd = f"sudo docker run -it -v {local_dir} -v {force_dir} davidfrantz/force " \
+                cmd = f"sudo docker run -it -v {local_dir} -v {force_dir} davidfrantz/force:latest " \
                       f"force-higher-level {temp_folder}/{project_name}/FORCE/{basename}/sample_X00{x_c}_Y00{y_c}.prm"
 
                 if preprocess_params["hold"] == True:
