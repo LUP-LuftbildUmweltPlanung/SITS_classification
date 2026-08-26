@@ -13,77 +13,91 @@ class TransformerEncoder(ClassificationModel):
     def __init__(self, in_channels=13, len_max_seq=100,
             d_word_vec=512, d_model=512, d_inner=2048,
             n_layers=6, n_head=8, d_k=64, d_v=64,
-            dropout=0.2, nclasses=6, response=None):
+            dropout=0.2, nclasses=6, response=None, pooling="attention", doy_start=0,
+            pe_mode='thermal_hybrid', pe_combine='add'):
 
+        self.doy_start = int(doy_start)
         self.response = response
         self.d_model = d_model
+        self.pooling = pooling
+        self.pe_mode = pe_mode
+        self.pe_combine = pe_combine
         super(TransformerEncoder, self).__init__()
+
+        if d_model % n_head != 0:
+            raise ValueError(f"hidden_dims ({d_model}) must be devidable by n_heads ({n_head}).")
+        if pooling not in ("max", "mean", "attention"):
+            raise ValueError(f"unknown pooling: {pooling}")
 
         self.inlayernorm = nn.LayerNorm(in_channels)
         self.convlayernorm = nn.LayerNorm(d_model)
         self.outlayernorm = nn.LayerNorm(d_model)
 
-        self.inconv = torch.nn.Conv1d(in_channels, d_model, 1)
-        #self.inconv_bn = nn.BatchNorm1d(d_model)
-
+        #self.inconv = torch.nn.Conv1d(in_channels, d_model, 1)
+        self.inconv = nn.Sequential(
+            nn.Conv1d(in_channels, d_model, 1), nn.GELU(),
+            nn.Conv1d(d_model, d_model, 1))
+        #self.inconv_bn = nn.BatchNorm1d(d_model) #keep for later adjustments
         self.encoder = Encoder(
             n_src_vocab=None, len_max_seq=len_max_seq,
             d_word_vec=d_word_vec, d_model=d_model, d_inner=d_inner,
             n_layers=n_layers, n_head=n_head, d_k=d_k, d_v=d_v,
-            dropout=dropout)
+            dropout=dropout, pe_combine=pe_combine)
 
-        self.outlinear = nn.Linear(d_model, nclasses, bias=False)
+        self.outlinear = nn.Linear(d_model, nclasses, bias=True)
 
-        self.tempmaxpool = nn.AdaptiveMaxPool1d(1)
-        #self.tempmaxpool = nn.MaxPool1d(int(len_max_seq))
+        if pooling == "attention":
+            self.pool_query = nn.Parameter(torch.randn(1, 1, d_model) * (d_model ** -0.5))
 
-
-    def _logits(self, x, doy, thermal = None):
+    def _logits(self, x, doy, thermal = None, mask=None):
 
         # b,d,t - > b,t,d
         x = x.transpose(1,2)
         device = x.device
 
-        mask_x = x
+        if mask is None:
+            raise ValueError("no mask defined")
+        mask = mask.to(device)
 
-        x = self.inlayernorm(x)
+        #x = self.inlayernorm(x)
         x = self.inconv(x.transpose(1,2)).transpose(1,2)
-        #x = self.inconv_bn(x)
         x = self.convlayernorm(x)
 
-        #batchsize, seq, d = x.shape
-        #print(seq)
-        #src_pos = torch.arange(1, seq + 1, dtype=torch.long).expand(batchsize, seq)
-        src_pos = doy.long()
-        if thermal is not None:
-            thermal = thermal.long()
-            thermal = thermal.to(device)
-            src_pos_month = None
 
-        else:
-            doy_y = torch.remainder(doy, 365)  #
-            src_pos_month = doy_y.long()
-            src_pos_month = src_pos_month.to(device)
+        if self.pe_mode == "calendar":
+            abs_pos = doy
+            cyc_pos = torch.remainder(doy + self.doy_start, 365)
+        elif self.pe_mode == "thermal_hybrid":
+            abs_pos = doy
+            cyc_pos = thermal                      # B x T
+        else:  # "thermal"
+            cyc_pos = thermal[..., 0]              # B x T x 2 -> reset channel
+            abs_pos = thermal[..., 1]              # cumulative channel
 
-        src_pos = src_pos.to(device)
-
-        enc_output, enc_slf_attn_list = self.encoder.forward(src_seq=x, src_pos=src_pos, src_pos_month=src_pos_month, src_thermal = thermal, mask_x = mask_x, return_attns=True)
+        enc_output, = self.encoder.forward(
+            src_seq=x, abs_pos=abs_pos, cyc_pos=cyc_pos,
+            mask=mask, return_attns=False)
         enc_output = self.outlayernorm(enc_output)
         ##########masking for padding
-        mask = mask_x.sum(dim=-1) > 0
-        mask_unsqueezed = mask.unsqueeze(-1)
-        enc_output = enc_output * mask_unsqueezed.float()
-        ##########masking for padding ende
+        mask_u = mask.unsqueeze(-1)  # B x T x 1
 
-        enc_output = self.tempmaxpool(enc_output.transpose(1, 2)).squeeze(-1)
+        if self.pooling == "max":
+            pooled = enc_output.masked_fill(~mask_u, float('-inf')).max(dim=1).values
+        elif self.pooling == "mean":
+            pooled = (enc_output * mask_u).sum(dim=1) / mask_u.sum(dim=1).clamp(min=1)
+        else:  # attention
+            q = self.pool_query.expand(enc_output.size(0), -1, -1)  # B x 1 x d
+            scores = torch.matmul(q, enc_output.transpose(1, 2)) / (self.d_model ** 0.5)
+            scores = scores.masked_fill(~mask.unsqueeze(1), float('-inf'))
+            pooled = torch.matmul(scores.softmax(dim=-1), enc_output).squeeze(1)
 
-        logits = self.outlinear(enc_output)
+        logits = self.outlinear(pooled)
 
 
         return logits, None, None, None
 
-    def forward(self, x, doy, thermal = None):
-        logits, *_ = self._logits(x, doy, thermal)
+    def forward(self, x, doy, thermal = None, mask=None):
+        logits, *_ = self._logits(x, doy, thermal, mask)
 
         if self.response == "classification":
             logprobabilities = F.log_softmax(logits, dim=-1)
@@ -93,6 +107,8 @@ class TransformerEncoder(ClassificationModel):
             logprobabilities = torch.sigmoid(logits)
         elif self.response == "regression":
             logprobabilities = logits  # Return logits directly without any activation
+        elif self.response == "regression_hlgauss":
+            logprobabilities = logits  # rohe Bin-Logits, Softmax passiert in der Loss
         else:
             # If response is not one of the predefined types, raise an error
             raise ValueError("Response type must be 'classification', 'regression', 'regression_relu', or 'regression_sigmoid'.")
@@ -108,7 +124,7 @@ class TransformerEncoder(ClassificationModel):
     def load(self, path):
         print("loading model from "+path)
         install_legacy_pickle_compat()
-        snapshot = torch.load(path, map_location="cpu")
+        snapshot = torch.load(path, map_location="cpu", weights_only=False)
         model_state = snapshot.pop('model_state', snapshot)
         self.load_state_dict(model_state)
         return snapshot

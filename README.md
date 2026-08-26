@@ -1,6 +1,9 @@
 # SITS Classification
 
-Code for SatelliteImageTimeSeries (SITS) Classification based on [FORCE Time Series Framework](https://force-eo.readthedocs.io/en/latest/index.html).
+Per-pixel classification and regression from Sentinel-2 image time series (SITS), built on the
+[FORCE Time Series Framework](https://force-eo.readthedocs.io/en/latest/index.html).
+The main model is a transformer encoder that consumes irregular, cloud-gapped time series
+directly (no interpolation) and supports thermal time as positional encoding.
 
 
 ## 1. Installing
@@ -9,97 +12,158 @@ conda create --name SITSclass python==3.9
 conda activate SITSclass
 cd /path/to/repository/SITS_classification
 pip install -r requirements.txt
-sudo apt-get install xterm
 ```
 
-_**Notes:**_
+Requirements:
+- FORCE as Docker image, pinned to `davidfrantz/force:3.10.04` (`force/__init__.py`) →
+  [How to install FORCE with Docker](https://force-eo.readthedocs.io/en/latest/setup/docker.html#docker).
+  FORCE is called through `sudo docker run`; the user needs passwordless sudo, or membership
+  in the `docker` group with the `sudo` removed in `force/`. FORCE runs headless by default;
+  `hold=True` in `preprocess_params` opens each FORCE step in an `xterm` window that stays
+  open for debugging and therefore needs a display (`apt-get install xterm`).
+- A FORCE Level-2 datacube (Sentinel-2, EPSG:3035) mounted at `force_dir`.
+- CUDA-capable GPU for training (developed on CUDA 11.4 / torch 2.0.1, see `requirements.txt`).
+  Prediction and the tests also run on CPU.
+- Thermal-time raster (daily cumulative growing degree days, EPSG:3035, one band per day
+  with the date `YYYYMMDD` as band description), only if `pe_mode` uses thermal time.
+  Based on interpolated DWD soil temperature ([source](https://opendata.dwd.de/climate_environment/CDC/grids_germany/daily/soil_temperature_5cm/)),
+  download the current raster [here](https://cloud2.lup-umwelt.de/index.php/s/pM8FaSL5WgjP2PD).
 
-code is build upon FORCE-Datacube and -Framework (Docker, recommended FORCE-Version 3.7.11)
+Quick check that the installation works (no data, GPU or FORCE needed, ~2 min):
 
--> [How to Install FORCE with Docker](https://force-eo.readthedocs.io/en/latest/setup/docker.html#docker)
+```
+python -m pytest tests/ -q
+```
 
-code is build upon CUDA 11.4 
-
-_*Can also work with other versions but be careful with other libraries or changed functionalities*_
 
 ## 2. Getting Started
 
 ### 2.1 Basics
-The script is based on the following folder structure:
+
+Two entry points, executed in order. Parameters are set inside the scripts and documented there.
+Both ship with the bundled test data (`tests/raw_data/`) as a runnable example.
 
 <img src="img/folderstructure.png" width="650" height="700" />
 
-**To use the scripts:**
+- `class_main_1_train.py` – extract FORCE time series at the reference points and train a model
+- `class_main_2_predict.py` – predict a map for an AOI with a trained model
 
-Specify parameters within the _main_ scripts and execute them:
+<img src="img/flowchart.png" width="700" height="700" />
 
-- class_main_1_sampling.py
-- class_main_2_train.py
-- class_main_3_predict.py
+Reference points are one or more point shapefiles (`*_YYYY.shp`, the year is the observation
+year; with `split_method="user_defined"` the file name also carries `train`, `val` or `test`)
+with a response column; for classification the classes must be contiguous integers `0, 1, 2, …`.
 
-Recently Thermal Time for SITS Classification was integrated [Publication](https://arxiv.org/pdf/2203.09175), based on interpolated Soil Temperature Data from [DWD](https://opendata.dwd.de/climate_environment/CDC/grids_germany/daily/soil_temperature_5cm/)
+To skip FORCE and train on already extracted features, see `tests/train_data_csv/`: one
+folder per response (`reg_hlgauss` with `cc`/`cc_std`, `class` with five classes), each with
+`sepfiles/{train,val,test}/csv/` (one CSV per sample: `year`, `doy`, `label`, `thermal`, `std`
+and the ten bands) and a `meta.csv` with coordinates.
 
-Download most recently updated Thermal Time Raster from [here](https://cloud2.lup-umwelt.de/index.php/s/pM8FaSL5WgjP2PD)
- 
- 
-**There are various entry points and use cases which are briefly presented in the following flowchart:**
-
-To exclude FORCE for Training and use already existing Features & Responses take a look at the example files:
-./pytorch/example/_SITSrefdata/...
-
-Note: preprocess_settings.json is used to carry uniform settings from training to prediction with a model
-
-<img src="img/flowchart.png" width="700" height="700" /> 
+`preprocess_settings.json` is written next to every model and carries the FORCE and
+time-window settings (`FORCE_IMAGE`, `SCREEN_QAI`, band order, `time_range`) from training to
+prediction, so a model can only be applied to data prepared exactly like its training data. The
+checkpoint itself stores `model_config` (architecture, `pe_mode`, `pooling`, HL-Gauss bin
+geometry, `doy_start`); prediction reads these and refuses mismatches.
 
 
-## 2.2 Workflow
+### 2.2 Responses
 
-### a) Training
+Set `response` in `args_train`:
 
-If you just want to Predict with existing model you can continue with chapter b) Prediction.
-
-#### *class_main_1_sampling.py*
-
-If you already have sample points with response variable you can skip the first Step but be aware:
-
-- for classification you need continous values starting from [0, 1, 2, ...].
-
-For parameter descriptions read the comments within the script. Please note:
-- the input for the sampling script are one or multiple shapefiles that contain one polygon as area of interest 
-- you can use the implementation for stratification by defining paths to raster files but expecially for multiple files be aware of the right order for shapefiles and startification raster files (naming)
-- the output folder for sample points will be in ./results/_SamplingPoints/
+| response | target | loss | notes |
+|---|---|---|---|
+| `classification` | integer classes `0, 1, 2, …` (contiguous) | NLL, optional class weights | `use_class_weights` |
+| `regression` / `regression_relu` / `regression_sigmoid` | continuous | MSE | optional `norm_factor_response` |
+| `regression_hlgauss` | continuous in `[v_min, v_max]` with per-sample std | HL-Gauss (see 2.3) | needs `column_name_hlstd` |
 
 
-#### *class_main_2_train.py*
-Within the training script, there are 3 steps with their respective parameter settings:
+### 2.3 HL-Gauss regression
 
-- preprocess_params (preprocessing via FORCE & sampling of features for classification)
-- args_train (parameters for model training)
+For reference data with a known per-sample uncertainty (e.g. canopy cover from drone mosaics with a
+`cc_std` column) the target is not a number but a Gaussian over histogram bins, and the model
+predicts that histogram (Imani & White 2018, Farebrother et al. 2024). The prediction is the mean of
+the predicted histogram, its spread is available as an uncertainty band.
 
-The parameters are described in the respective file.
+Parameters in `config_hyperparameter.py` (`_transformer_static`):
 
-Training runs now also store a self-contained checkpoint metadata block (`model_config`, preprocess signature, MLflow logging context) and an `artifact_manifest.json` with hashes and file sizes for the most important artifacts.
+- `n_bins`, `n_pad` – bins across `[v_min, v_max]` plus padding bins beyond both ends, so values at the range limits can be represented without bias. Default 50 + 2×10 over [0, 1] → 70 logits.
+- `sigma_min` – lower bound on the per-sample std (≈ one bin width).
+- `zero_weight`, `max_weight` – extra sample weight on the two range limits, because "no canopy" and "fully covered" are physical states, not accidents of a continuous distribution. On top, samples are inversely weighted by their coarse-bin frequency within the batch.
+- `v_min`, `v_max` – target range; all other settings (bins, clipping) are relative to it.
 
-Especially for DeepLearning models Hyperparameters can be crucial. You can either configure them at *config_hyperparameter.py* or try different combinations by setting tune in args_train to True. While tuning hyperparameter a new folder next to the model will be created named optuna. To analyze hyperparameter tuning results open terminal and type the following:
-```
-conda activate SITSclass
-optuna-dashboard /path/to/optuna/config
-```
+Target distributions near the range limits are truncated symmetrically around the label
+(`symmetric_edges=True` in `HLGauss`), so a wide uncertainty at 0 or 1 does not pull the training
+target inward.
 
-### b) Prediction
-To make a prediction, simply define a project name and set the model path & shapefile for the study area.
-The prediction is based on the year in the shapefile of the study area or can be self defined. 
+Metrics in `log.csv`: `rmse`, `r2`, their variants weighted by inverse target frequency (`rmse_w`, `r2_w`),
+`frac_low` / `frac_high` (share of predictions at the range limits), `loss` (cross-entropy, includes
+the constant target entropy) and `loss_kl` (the reducible part; compare this one across runs).
 
-Additionally, the following settings can be adjusted:
- 
-Chunksize can be modified --> A larger chunksize leads to faster calculations but may reach the GPU's limit with longer time series
-Deep Learning models base their class predictions on probabilities. In addition to predicting target classes, the raw value can also be output with the 'probability' parameter.
 
-Prediction prefers the metadata embedded in the checkpoint itself and falls back to the JSON files in the model directory when needed.
+### 2.4 Positional encoding and time
 
-### c) Importing Legacy Models Into MLflow
+`pe_mode` in `config_hyperparameter.py`:
 
-Older checkpoints can be imported into the current MLflow server with:
+- `calendar` – absolute day within the window + day of year (no thermal raster needed)
+- `thermal` – cumulative growing degree days (GDD) + GDD with yearly reset (needs `thermal_time` raster)
+- `thermal_hybrid` – absolute day + cumulative GDD
+
+`pe_combine="concat"` gives each time axis half of `d_model`; `add` is the legacy sum.
+`time_range = ["3", "06-01"]` means a three-year window ending on 1 June of the observation year.
+Thermal values are matched to acquisitions by the raster's band descriptions (`YYYYMMDD`), in
+training and prediction alike; a missing date is an error, not a silent gap.
+
+
+### 2.5 Training (`class_main_1_train.py`)
+
+Two parameter blocks: `preprocess_params` (FORCE extraction at the reference points) and `args_train`
+(model and training). Hyperparameters live in `config_hyperparameter.py`; set `tune=True` for an
+Optuna search (results next to the model in `optuna/`, browse with `optuna-dashboard /path/to/optuna/storage`).
+
+Training writes `best_model.pth` (selected by `selection_metric` on the validation split),
+`final_model.pth`, `log.csv`, `hyperparameters.json`, `preprocess_settings.json`,
+`valid_predictions_best.csv` and an `artifact_manifest.json` with hashes. MLflow logging is optional
+(`use_mlflow`; copy `mlflow_config.py.example` to `mlflow_config.py` and fill in the server
+details – that file is gitignored).
+
+Evaluation protocol: the `val` split selects the checkpoint and drives early stopping, so its
+numbers in `log.csv` are optimistically biased. Report results from a `test` split that was never
+used for selection (CSV mode of the prediction script, section 2.6).
+
+Data augmentation (`augmentation` = 0 … 1): band gain, day shift and observation drop, jointly scaled.
+A consistency term between two disjoint half-series of the same pixel is implemented
+(`consistency_weight`) but off by default: it regularised training without improving held-out
+validation in our tests. See the comment in `config_hyperparameter.py` before turning it on.
+
+FORCE thread split (`NTHREAD_READ/COMPUTE/WRITE`): writing the multi-band time-series stacks is the
+heaviest stage, `3 / 3 / 6` worked best for us.
+
+
+### 2.6 Prediction (`class_main_2_predict.py`)
+
+Set `model_path` and the AOI shapefile(s); the observation year is taken from the shapefile name
+(`*_YYYY.shp`) or `years`. FORCE is run per tile with the settings stored next to the model.
+
+Settings:
+- `chunksize` – pixels per GPU batch. Attention memory scales with chunksize × T², halve it on CUDA out-of-memory.
+- `row_block` – rows of a tile read and predicted at once (default `ROW_BLOCK = 512` in `pytorch/predict.py`). Host memory per block is bands × T × rows × width × 2 bytes; 500 rows of a 3-year tile need ~4 GB, a whole 3000-row tile 25 GB. Results do not depend on the block size.
+- `thermal_time_prediction` – GDD raster, required for thermal `pe_mode`s; must cover the AOI.
+- `clip_below`, `clip_above` – snap predictions within this fraction of the range to the exact limit (e.g. 0.04 → predictions < 0.04 become 0).
+- `hlg_output_std` – write the predicted spread as a second band (HL-Gauss only).
+- `probability` – classification only: `False` (class), `True` (all class probabilities), `"top_3"`.
+- `model_path2`, `model_path3` – apply further models to the same time series without re-running FORCE. Their `preprocess_settings.json` must match the primary model's band order, window and screening; this is checked at start.
+
+Which pixels get a prediction: a timestep counts as an observation only if every band has a
+value (same rule as training) and the bands are not all zero (FORCE writes 0-filled stripes at the
+edge of skipped blocks). Pixels with fewer than `MIN_OBS = 5` observations (`pytorch/predict.py`) get nodata.
+Inference runs in fp32, the precision the model was validated in.
+
+`reference_folder` switches to CSV mode: predicts the `test` CSVs of a reference dataset and writes
+`predictions.csv` / `.gpkg` with `label`, `prediction`, `spread` (HL-Gauss) and `ref_std`. This is
+the path for reported numbers and for uncertainty calibration (error vs. `spread`, error vs. `ref_std`).
+
+
+### 2.7 Importing legacy models into MLflow
 
 ```
 python scripts/import_legacy_model_to_mlflow.py \
@@ -108,64 +172,59 @@ python scripts/import_legacy_model_to_mlflow.py \
     --experiment legacy_models
 ```
 
-This creates a new MLflow run for the legacy model and logs:
-
-- the original checkpoint as an artifact
-- an MLflow PyTorch model artifact
-- an import summary with recovered model metadata
-- an artifact manifest with hashes and file sizes
-- any available config files from `--config-dir`
-
-Use `--config-dir` to point to the folder that contains files such as:
-
-- `hyperparameters.json`
-- `preprocess_settings.json`
-- `training_parameters.json`
-- `resolved_hyperparameters.json`
-
-If the old checkpoint does not already contain `model_config`, provide a JSON file with the missing architecture fields by using `--model-config`.
-
-Minimal example for a transformer `model_config.json`:
+Logs the checkpoint, an MLflow PyTorch model, an import summary and the config files in
+`--config-dir` (`hyperparameters.json`, `preprocess_settings.json`, …). If the checkpoint has no
+`model_config`, supply one with `--model-config`, minimal example:
 
 ```json
-{
-    "model": "transformer",
-    "response": "classification",
-    "nclasses": 5,
-    "input_dims": 10,
-    "seqlength": 366,
-    "hidden_dims": 128,
-    "dropout": 0.2,
-    "n_layers": 4,
-    "n_heads": 8
-}
+{"model": "transformer", "response": "classification", "nclasses": 5, "input_dims": 10,
+ "seqlength": 366, "hidden_dims": 128, "dropout": 0.2, "n_layers": 4, "n_heads": 8}
 ```
 
-Important: importing a legacy model into MLflow is for tracking and analysis in the MLflow web UI. Prediction in this repository still uses the local `.pth` checkpoint path.
+Prediction still uses the local `.pth` path; the MLflow import is for tracking only.
 
+
+## 3. Tests
+
+```
+python -m pytest tests/ -q                 # all three, ~2 min on CPU
+python -m pytest tests/ -q -m "not slow"   # tests 1 and 2 only, ~5 s
+```
+
+| test | what it pins down |
+|---|---|
+| `test_1_model_invariants.py` | padded positions and observation order do not change the output, over every `pe_mode` × `pe_combine` × `pooling` |
+| `test_2_hlgauss.py` | the smeared target keeps its mean at y (also at the range edges), CE = target entropy + KL |
+| `test_3_pipeline.py` (`slow`) | train → checkpoint reloads via `predict.load_model` → `predict_csv` on a test split reproduces the logged validation rmse → the map predicted from the bundled FORCE tile carries the same numbers at the test points, and the FORCE block-edge zero stripe gets nodata |
+
+Fixtures: `tests/raw_data/` (reference points Berlin 2020 / Potsdam 2022, prediction polygon),
+`tests/train_data_csv/` (extracted time series per response), `tests/pred_data_force/` (one FORCE
+TSS tile over the polygon). When a silent bug is found (wrong value, no exception), add the value it
+produced as an assertion here.
+
+Results are reproducible up to GPU nondeterminism: seeds are set, attention on GPU is not bit-exact.
 
 
 ## Versioning
-2.0
 
-## Changelog
-2.0: Added Thermal Time for SITS Classification 
+3.0 
 
 
 ## Authors
 
 * [**Benjamin Stöckigt**](https://github.com/Bensouh)
+* [**Sebastian Valencia**](https://github.com/Azarozo19)
+* [**Frederic Sorbe**](https://github.com/FredericSorbe)
+* [**Agnessa Karapetian**](https://github.com/Agnessa14)
+
 
 ## License
 
-This project is licensed under the GNU General Public Licence, Version 3 (GPLv3) - see the [LICENSE.md](LICENSE.md) file for details 
+GNU General Public Licence, Version 3 (GPLv3) – see [LICENSE](LICENSE).
+
 
 ## Acknowledgments
 
-* Time Series Classification based on [Marc Rußwurm](https://github.com/MarcCoru)
-
-https://github.com/MarcCoru/crop-type-mapping
-
-* Thermal Time Integration based on [Joachim Nyborg](https://github.com/jnyborg)
-  
-https://arxiv.org/pdf/2203.09175
+* Time series transformer based on [Marc Rußwurm](https://github.com/MarcCoru), [crop-type-mapping](https://github.com/MarcCoru/crop-type-mapping)
+* Thermal time integration based on [Joachim Nyborg](https://github.com/jnyborg), [publication](https://arxiv.org/pdf/2203.09175)
+* HL-Gauss: Imani & White (2018), Farebrother et al. (2024)

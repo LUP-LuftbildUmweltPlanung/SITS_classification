@@ -1,125 +1,97 @@
+from config_zoo import zoo_config, zoo_tune
+
+ZOO_MODELS = ("tempcnn", "rnn", "msresnet")
+
+
+def _transformer_static():
+    """Everything the tuner does NOT search.
+
+    Shared by both paths so the study optimises the same configuration that is
+    used in production. 
+    """
+    return {
+        "model": "transformer",
+        "pooling": "attention",             # "max" | "mean" | "attention". How the time axis collapses to one vector.
+        "warmup": 600,                      # steps until the learning rate peaks, then decay with step^-0.5; the peak is set by learning_rate
+        "selection_metric": "rmse",         # validation metric picks best_model.pth
+                                            # regression: "rmse" | "rmse_w" | "r2" | "r2_w"
+                                            # classification: "mean_f1" | "accuracy"
+        "partition": 100,                   # Percentage of the training set actually used
+        "norm_factor_features": 1e-4,       # Reflectance scaling. FORCE delivers int16 (0...10000), the model sees ~0..1
+        "norm_factor_response": None,       # forced to None for hlgauss/classification. Target scaling, only relevant for plain regression
+        "pe_mode": "thermal",               # 'thermal'        abs = cumulative GDD, cyc = GDD with yearly reset
+                                            # 'calendar'       abs = day of window, cyc = day of year
+                                            # 'thermal_hybrid' abs = day of window, cyc = cumulative GDD
+        "pe_combine": "concat",             # 'add' (legacy) | 'concat' gives each time axis d_model/2 dims and keeps them separable
+        "use_class_weights": "train",       # None | 'train' | 'valid'; classification only
+        "augmentation": 1,                  # 0 = off, Scales all three augmentations jointly: band gain N(0, 0.03*p),
+                                            # day shift N(0, 7*p days), observation drop |N(0, 0.10*p)
+        "valid_every_n_epochs": 2,          # skip validation epochs to save time
+        "checkpoint_every_n_epochs": 20,    # crash insurance only 
+        # --- HL-Gauss, response="regression_hlgauss" ---
+        "n_bins": 50,                       # Bins across [v_min, v_max]. Bin width = (v_max-v_min)/n_bins
+        "n_pad": 10,                        # Bins added beyond each end, e.g. [-0.2, 1.2] here
+        "sigma_min": 0.02,                  # std below this is raised to it, ~ one bin width, as the literature suggests
+        "v_min": 0.0,                       # Target range. Everything else (clipping thresholds, bin geometry) is
+        "v_max": 1.0,                       # expressed relative to this span
+        "zero_weight": 2.2,                 # Sample weights at the two edges of the range, 1.0 in between
+        "max_weight": 2.8,
+        # --- Consistency Loss Implementation ---
+        "consistency_weight": 0,
+                                            # Multiplier on the consistency term: two disjoint views of the same
+                                            # series must give the same prediction (e.g. MSE between them), ramped in
+                                            # over warmup. 0 = off.
+                                            # The right value depends on the size of that MSE, i.e. on what is compared:
+                                            #   regression_hlgauss, regression_sigmoid   50   (values in [0,1])
+                                            #   regression, regression_relu              50 / target_range^2  
+                                            #   classification                           50 * nclasses        
+                                            # Sanity checks in log.csv: loss_cons should settle at a plateau after
+                                            # the ramp, not crash by orders of magnitude, and frac_low/frac_high
+                                            # must not fall to 0 - both mean the weight is too high and the model
+                                            # collapses toward the mean. As a rule of thumb, weight*loss_cons should
+                                            # end up around 5-20 % of loss_kl (hlgauss) or loss (other responses).
+                                            # TESTED WITH 50, no INREASE IN VALIDATION ACCURACY FOR HOLDOUT Potsdam TRAIN Berlin --> DISABLE for now
+        "consistency_perturbations": ["scaling"], # ["shift", "scaling"]
+                                            # the disjoint split in collate_fn is always
+                                            # applied and is not listed here. "shift" is
+                                            # deliberately omitted: enforcing phase
+                                            # invariance through the loss would do the
+                                            # thermal encodings job 
+        "consistency_scaling_sigma": 0.03,  # Standard deviation of the per-band gain
+    }
+
+
 def hyperparameter_config(model):
-    assert model in ["tempcnn", "transformer", "rnn", "msresnet"]
-    if model == "tempcnn":
-        return {
-            "model": "tempcnn",
-            "batchsize": 512,  # batch size
-            "kernel_size": 3,
-            "hidden_dims": 128,
-            "dropout": 0,
-            "weight_decay": 0.00012,
-            "learning_rate": 0.00018,
-            'partition': 100,  # partition of whole reference data
-            'norm_factor_features': 1e-4,
-            'norm_factor_response': 10,# "log10", #Response Scaling will be done after Caching, Should be None for Classification. Can be a Value e.g. 1e-3, None or "log10"
-            ## take cre for norm_factor_response and regression_relu / regression_sigmoid
-        }
-    elif model == "transformer":
-        return {
-            "model": "transformer",
-            "batchsize": 512,  # batch size
-            "hidden_dims": 128,
-            "n_heads": 5,
-            "n_layers": 3,
-            "learning_rate": 0.00040576519522827673,
-            "dropout": 0,
-            "weight_decay": 0.00012019569178840425,
-            "warmup": 1000,
-            'partition': 100,  # partition of whole reference data
-            'norm_factor_features': 1e-4,
-            'norm_factor_response': 10, #1e-1,# "log10", #Response Scaling will be done after Caching, Should be None for Classification. Can be a Value e.g. 1e-3, None or "log10"
-            ## take cre for norm_factor_response and regression_relu / regression_sigmoid
-        }
-    elif model == "rnn":
-        return {
-            "model": "rnn",
-            "batchsize": 512,  # batch size
-            "num_layers": 4,
-            "hidden_dims": 32,
-            "learning_rate": 0.010489,
-            "dropout": 0,
-            "weight_decay": 0.000371,
-            "bidirectional": True,
-            'partition': 100,  # partition of whole reference data
-            'norm_factor_features': 1e-4,
-            'norm_factor_response': 10,# "log10", #Response Scaling will be done after Caching, Should be None for Classification. Can be a Value e.g. 1e-3, None or "log10"
-            ## take cre for norm_factor_response and regression_relu / regression_sigmoid
-        }
-    elif model == "msresnet":
-        return {
-            "model": "msresnet",
-            "batchsize": 512,  # batch size
-            "hidden_dims": 32,
-            "weight_decay": 0.000059,
-            "learning_rate": 0.000657,
-            'partition': 100,  # partition of whole reference data
-            'norm_factor_features': 1e-4,
-            'norm_factor_response': 10,# "log10", #Response Scaling will be done after Caching, Should be None for Classification. Can be a Value e.g. 1e-3, None or "log10"
-            ## take cre for norm_factor_response and regression_relu / regression_sigmoid
-        }
-    else:
-        raise ValueError("Invalid model")
+    if model in ZOO_MODELS:
+        return zoo_config(model)
+    if model != "transformer":
+        raise ValueError(f"unknown model: {model}")
+    return {
+        **_transformer_static(),
+        "batchsize": 512,
+        "hidden_dims": 128,
+        "n_heads": 4,
+        "n_layers": 3,
+        "dropout": 0.1,
+        "weight_decay": 1.2e-4,
+        "learning_rate": None,   # peak of the Noam schedule, reached at step == warmup.
+                                   # None falls back to the plain formula
+                                   # (d_model^-0.5 * warmup^-0.5 = 3.6e-3 here).
+    }
 
 
-def hyperparameter_tune(trial,model):
-        assert model in ["tempcnn", "transformer", "rnn", "msresnet"]
-        if model == "tempcnn":
-            return {
-                "model": "tempcnn",
-                "batchsize": 2 ** trial.suggest_int("hidden_dims", 7, 9),  # (name, low, high, step)
-                "kernel_size": trial.suggest_int("kernel_size", 3, 7, step=2),
-                "hidden_dims": 2 ** trial.suggest_int("hidden_dims", 5, 8),# (name, low, high, step)
-                "dropout": trial.suggest_float("dropout", 0, 1),
-                "learning_rate": trial.suggest_float('learning_rate', 1e-4, 1e-2, log=True),
-                "weight_decay": trial.suggest_float('weight_decay', 1e-5, 1e-3, log=True),
-                "partition": trial.suggest_int("partition", 20, 100, step=10),  # (name, low, high, step)
-                "norm_factor_features": 1e-4, #trial.suggest_float("norm_factor_features", 1e-5, 1e-3, log=True),
-                "norm_factor_response": trial.suggest_categorical("norm_factor_response", ["log10", 1e0, 1e1]),# "log10", #Response Scaling will be done after Caching, Should be None for Classification. Can be a Value e.g. 1e-3, None or "log10"
-                ## take cre for norm_factor_response and regression_relu / regression_sigmoid
-            }
-        elif model == "transformer":
-            return {
-                "model": "transformer",
-                "batchsize": 2 ** trial.suggest_int("batchsize", 7, 9),  # (name, low, high, step)
-                "hidden_dims": 2 ** trial.suggest_int("hidden_dims", 6, 8),# (name, low, high, step)
-                "n_heads": trial.suggest_int("n_heads", 3, 6),
-                "n_layers": trial.suggest_int("n_layers", 2, 5),
-                "dropout": trial.suggest_categorical("dropout", [0, 0.05, 0.1]),
-                "learning_rate": trial.suggest_float('learning_rate', 1e-4, 1e-2, log=True),
-                "weight_decay": trial.suggest_float('weight_decay', 1e-5, 1e-3, log=True),
-                "warmup": 1000,
-                "partition": 100,# trial.suggest_int("partition", 20, 100, step=10),  # (name, low, high, step)
-                "norm_factor_features": 1e-4, #trial.suggest_float("norm_factor_features", 1e-5, 1e-3, log=True),
-                "norm_factor_response": None,# "log10", #Response Scaling will be done after Caching, Should be None for Classification. Can be a Value e.g. 1e-3, None or "log10"
-                ## take cre for norm_factor_response and regression_relu / regression_sigmoid
-            }
-        elif model == "rnn":
-            return {
-                "model": "rnn",
-                "batchsize": 2 ** trial.suggest_int("hidden_dims", 7, 9),  # (name, low, high, step)
-                "dropout": trial.suggest_float("dropout", 0, 0.9, step=0.3),
-                "n_layers": trial.suggest_int("n_layers", 3, 6),
-                "hidden_dims": trial.suggest_int("hidden_dims", 64, 512, step=64),# (name, low, high, step)
-                "learning_rate": trial.suggest_float('learning_rate', 1e-5, 1e-2, log=True),
-                "weight_decay": trial.suggest_float('weight_decay', 1e-6, 1e-3, log=True),
-                "bidirectional": True,
-                "partition": trial.suggest_int("partition", 20, 100, step=20),  # (name, low, high, step)
-                "norm_factor_features": 1e-4, #trial.suggest_float("norm_factor_features", 1e-5, 1e-3, log=True),
-                "norm_factor_response": trial.suggest_categorical("norm_factor_response", ["log10", 1e0, 1e1]),# "log10", #Response Scaling will be done after Caching, Should be None for Classification. Can be a Value e.g. 1e-3, None or "log10"
-                ## take cre for norm_factor_response and regression_relu / regression_sigmoid
-            }
-        elif model == "msresnet":
-            return {
-                "model": "msresnet",
-                "batchsize": 2 ** trial.suggest_int("hidden_dims", 7, 9),  # (name, low, high, step)
-                "hidden_dims": trial.suggest_int("hidden_dims", 64, 512, step=64),# (name, low, high, step)
-                "learning_rate": trial.suggest_float('learning_rate', 1e-5, 1e-2, log=True),
-                "weight_decay": trial.suggest_float('weight_decay', 1e-6, 1e-3, log=True),
-                "partition": trial.suggest_int("partition", 20, 100, step=20),  # (name, low, high, step)
-                "norm_factor_features": 1e-4, #trial.suggest_float("norm_factor_features", 1e-5, 1e-3, log=True),
-                "norm_factor_response": trial.suggest_categorical("norm_factor_response", ["log10", 1e0, 1e1]),# "log10", #Response Scaling will be done after Caching, Should be None for Classification. Can be a Value e.g. 1e-3, None or "log10"
-                ## take cre for norm_factor_response and regression_relu / regression_sigmoid
-            }
-        else:
-            raise ValueError("Invalid model")
-
+def hyperparameter_tune(trial, model):
+    if model in ZOO_MODELS:
+        return zoo_tune(trial, model)
+    if model != "transformer":
+        raise ValueError(f"unknown model: {model}")
+    return {
+        **_transformer_static(),
+        "batchsize": 2 ** trial.suggest_int("batchsize", 7, 9),
+        "hidden_dims": 2 ** trial.suggest_int("hidden_dims", 6, 8),
+        "n_heads": trial.suggest_categorical("n_heads", [2, 4, 8]),
+        "n_layers": trial.suggest_int("n_layers", 2, 5),
+        "dropout": trial.suggest_categorical("dropout", [0, 0.1, 0.2]),
+        "weight_decay": trial.suggest_float("weight_decay", 1e-5, 1e-3, log=True),
+        "learning_rate": trial.suggest_float("learning_rate", 1e-4, 5e-3, log=True),
+    }

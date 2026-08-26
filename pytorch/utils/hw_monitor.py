@@ -108,8 +108,13 @@ class HWMonitor(Thread):
 
     def get_disk_usage(self):
         usage = {}
-        disk = psutil.disk_io_counters(perdisk=True, nowrap=True)
-        for d in self.disks:
+        disk = psutil.disk_io_counters(perdisk=True, nowrap=True) or {}
+        # None / empty -> monitor every disk the OS reports; names that do not
+        # exist on this machine are skipped instead of crashing training/prediction
+        wanted = self.disks or list(disk.keys())
+        for d in wanted:
+            if d not in disk:
+                continue
             dd = disk[d]
             usage[d] = {"read_count": dd.read_count,
                         "write_count":dd.write_count,

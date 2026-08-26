@@ -8,11 +8,23 @@ The Scheduled Optimizer from the Transformer paper
 class ScheduledOptim():
     '''A simple wrapper class for learning rate scheduling'''
 
-    def __init__(self, optimizer, d_model, n_warmup_steps):
+    def __init__(self, optimizer, d_model, n_warmup_steps, peak_lr=None):
         self._optimizer = optimizer
         self.n_warmup_steps = n_warmup_steps
         self.n_current_steps = 0
-        self.init_lr = np.power(d_model, -0.5)
+        if peak_lr is not None:
+            # Explicit peak. The Noam schedule derives it from d_model and warmup:
+            # at d=128 / warmup=600 that is 3.6e-3, five times the 7e-4 the schedule
+            # was designed for (d=512 / warmup=4000). Both of our deviations push it
+            # up, so the model size would otherwise set the learning rate. Rescale so
+            # the maximum reached at step == n_warmup_steps is exactly peak_lr.
+            self.init_lr = peak_lr / (n_warmup_steps ** -0.5)
+        else:
+            self.init_lr = np.power(d_model, -0.5)
+
+    def get_lr(self):
+        """Current learning rate (for logging)."""
+        return self._optimizer.param_groups[0]['lr']
 
     def state_dict(self):
         return self._optimizer.state_dict()

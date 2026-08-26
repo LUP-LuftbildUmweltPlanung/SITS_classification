@@ -18,6 +18,8 @@ import shutil
 from tqdm import tqdm
 import datetime
 from force.force_class_utils import force_class
+import geopandas as gpd
+from scipy.spatial import cKDTree
 
 def force_sample(preprocess_params):
 
@@ -36,28 +38,34 @@ def load_thermal_data_to_memory(dataset):
     """
     return dataset.read()  # This reads all bands into a NumPy array.
 
-def calculate_band_index(time, dataset):
+def build_thermal_index(dataset):
+    """Map 'YYYYMMDD' -> 0-based band index, from the raster's own band descriptions.
     """
-    Calculates the band index for a given year and day of year (DOY).
-    """
-    # Define the start date of the raster stack (assuming it starts from 01-01-2017)
-    start_date = datetime.datetime(2015, 1, 1)
-    target_date = datetime.datetime.strptime(time, "%Y%m%d")
-    # Calculate the difference in days between start_date and target_date
-    days_since_start = (target_date - start_date).days
-    # Ensure the dataset has enough bands (days) to cover the requested date
-    if days_since_start >= dataset.count:
-        raise ValueError(f"The raster does not contain data for {target_date}.")
-    if days_since_start < 0:
-        raise ValueError(f"The raster data does not cover dates before {start_date}.")
-    # Return the band index (rasterio is 1-indexed)
-    return days_since_start
+    index = {}
+    for i, desc in enumerate(dataset.descriptions):
+        if desc:
+            index.setdefault(str(desc)[:8], i)
+    if not index:
+        raise ValueError(
+            "thermal raster has no band descriptions - training and inference must "
+            "use the same date lookup, so descriptions are required")
+    return index
+
+
+def calculate_band_index(time, thermal_index):
+    """0-based band index for a 'YYYYMMDD' string."""
+    key = str(time)[:8]
+    if key not in thermal_index:
+        raise ValueError(f"thermal raster has no band for date {key}")
+    return thermal_index[key]
 
 def extract_thermal_value_from_memory(thermal_data, dataset, coords, band_index):
     """
     Extracts the thermal value from the pre-loaded thermal data (NumPy array) based on coordinates and band index.
     """
     row, col = dataset.index(coords[0], coords[1])  # Get the row, col for the given coordinates
+    if not (0 <= row < dataset.height and 0 <= col < dataset.width):
+        return np.nan
     return thermal_data[band_index, row, col]  # Access the in-memory data for the specific band
 
 
@@ -84,15 +92,37 @@ def sample_to_ref_sepfiles(preprocess_params, **kwargs):
 
     # Load the thermal raster once if thermal_time is provided
     thermal_dataset = None
+    thermal_nodata = None
+    thermal_index = None
     if thermal_time is not None:
-        thermal_dataset = rasterio.open(thermal_time)  # Open once
-        thermal_data = load_thermal_data_to_memory(thermal_dataset)  # Load into memory
+        thermal_dataset = rasterio.open(thermal_time)
+        thermal_data = load_thermal_data_to_memory(thermal_dataset)
+        thermal_nodata = thermal_dataset.nodata
+        thermal_index = build_thermal_index(thermal_dataset)
+    hlstd_col = preprocess_params.get("column_name_hlstd")
+    HLSTD_OUT = "std"
+    hlstd_lookup = {}
+    if hlstd_col:
+        for aoi_path in preprocess_params["aois"]:
+            gdf = gpd.read_file(aoi_path)
+            if hlstd_col not in gdf.columns:
+                raise ValueError(f"Column '{hlstd_col}' not found in {aoi_path}")
+            if gdf.crs.to_epsg() != 3035:
+                gdf = gdf.to_crs(epsg=3035)
+            xy = np.column_stack([gdf.geometry.x.values, gdf.geometry.y.values])
+            hlstd_lookup[os.path.basename(aoi_path)] = (
+                cKDTree(xy), gdf[hlstd_col].to_numpy(dtype=float))
 
     # Initialize an empty DataFrame for storing coordinates
     coordinates_list = []
     global_idx = 0
     nan_idx = 0
     singlets_idx = 0
+    hlstd_nan_idx = 0
+    thermal_nan_idx = 0
+    partial_dropped_idx = 0
+    kept_timesteps = 0
+    cloud_dropped_idx = 0     # all bands NoData: QAI masking (cloud, shadow, snow)
     # Process each file pair individually
 
     # Get the list of all FORCE directories
@@ -129,6 +159,19 @@ def sample_to_ref_sepfiles(preprocess_params, **kwargs):
             tile_folder = os.path.basename(response_file)[9:-4] # X*_Y* force tile folder
             raster_path = glob.glob(f"{os.path.dirname(response_file)}/{tile_folder}/*.tif")[0]
 
+            hlstd_values = None
+            if hlstd_col:
+                tree, vals = hlstd_lookup[folder_name]
+                dist, nn_idx = tree.query(coordinates[['x', 'y']].to_numpy(), k=1)
+                bad = dist > 1.0
+                if bad.any():
+                    raise ValueError(
+                        f"{int(bad.sum())} of {len(dist)} coordinates in "
+                        f"{os.path.basename(coordinates_file)} are >1 m from any reference "
+                        f"point (max {dist.max():.2f} m) — check that {folder_name} matches "
+                        f"the AOI used for sampling")
+                hlstd_values = vals[nn_idx]
+
             #print(raster_path)
             timesteps_per_band = int(feature.shape[1] / bands)
 
@@ -143,6 +186,7 @@ def sample_to_ref_sepfiles(preprocess_params, **kwargs):
             total_items = len(feature)
             with tqdm(total=total_items, desc="Processing Rows") as pbar:
                 for row_idx, (feat_row, resp_row, coord_row) in enumerate(zip(feature.iterrows(), response.iterrows(), coordinates.iterrows())):
+                    pbar.update(1)  
                     feat_row = feat_row[1].values
                     resp_row = resp_row[1].values
                     coord_row_data = coord_row[1].values
@@ -150,9 +194,8 @@ def sample_to_ref_sepfiles(preprocess_params, **kwargs):
                     if np.all(np.isnan(feat_row)) or np.all(np.isnan(resp_row)):
                         nan_idx += 1
                         continue  # Skip the current iteration and move to the next array
-                    # If feat_row corresponds to just one timestep, skip the iteration
-                    if sum(~np.isnan(feat_row)) == bands:
-                        singlets_idx += 1
+                    if hlstd_values is not None and np.isnan(hlstd_values[row_idx]):
+                        hlstd_nan_idx += 1
                         continue
 
                     pixel_data = np.reshape(feat_row, (bands, timesteps_per_band)).T
@@ -180,27 +223,49 @@ def sample_to_ref_sepfiles(preprocess_params, **kwargs):
                         thermal_values = []
                         for time in timesteps[:timesteps_per_band]:
                             # Use the optimized function to extract from the loaded dataset
-                            band_index = calculate_band_index(time, thermal_dataset)
+                            band_index = calculate_band_index(time, thermal_index)
                             thermal_value = extract_thermal_value_from_memory(thermal_data, thermal_dataset, (coord_row_data[0], coord_row_data[1]), band_index)
                             thermal_values.append(thermal_value)
+                        thermal_values = np.array(thermal_values, dtype=float)
+                        if thermal_nodata is not None:
+                            thermal_values[thermal_values == thermal_nodata] = np.nan
+                        if np.isnan(thermal_values).any():
+                            thermal_nan_idx += 1
+                            continue
                         pixel_df.insert(3, 'thermal', thermal_values)
+
+                    if hlstd_values is not None:
+                        pixel_df.insert(3 + (thermal_time is not None), HLSTD_OUT, hlstd_values[row_idx])
 
 
                     # delete timesteps with only nan values
                     if preprocess_params["Interpolation"] == False:
-                        pixel_df = pixel_df.dropna(axis=0, how='all', subset=pixel_df.columns[4:])
+                        # a timestep with any missing band is not a complete acquisition:
+                        # the model masks per timestep, not per band.
+                        # Split by cause: all bands missing = QAI masking, some bands
+                        # missing = the per-band outlier detection in FORCE TSA.
+                        na = pixel_df[preprocess_params["feature_order"]].isna()
+                        cloud_dropped_idx += int(na.all(axis=1).sum())
+                        partial_dropped_idx += int((na.any(axis=1) & ~na.all(axis=1)).sum())
+                        pixel_df = pixel_df.dropna(axis=0, how='any',
+                                                   subset=preprocess_params["feature_order"])
+
+                        
                     else:
                         if pixel_df[preprocess_params["feature_order"]].isna().any().any():
                             pixel_df[preprocess_params["feature_order"]] = pixel_df[preprocess_params["feature_order"]].interpolate(method='linear', limit_direction='both',axis=0)
 
+                    if len(pixel_df) < 2:
+                        singlets_idx += 1
+                        continue
+                    kept_timesteps += len(pixel_df)
                     output_file_path = os.path.join(output_folder_sep, f"{global_idx}.csv")
                     pixel_df.to_csv(output_file_path, index=False)
 
                     temp_df = {'global_idx': global_idx, 'x': coord_row_data[0], 'y': coord_row_data[1], 'aoi': folder_name}
+                    if hlstd_values is not None: temp_df[HLSTD_OUT] = hlstd_values[row_idx]
                     coordinates_list.append(temp_df)
                     global_idx += 1
-                    # Update the progress bar after each iteration
-                    pbar.update(1)
 
             # Ensure that your train, valid, and test folders exist
             train_folder = os.path.join(output_folder_sep, "train/csv")
@@ -241,8 +306,18 @@ def sample_to_ref_sepfiles(preprocess_params, **kwargs):
 
     temp_df = pd.DataFrame(coordinates_list)
     temp_df.to_csv(os.path.join(output_folder, f"meta.csv"), index=False)
-    print(f"Process finished - deleted {nan_idx} samples cause their were no values & {singlets_idx} samples cause their was just 1 timestep")
-
+    print(f"Process finished - deleted {nan_idx} samples cause their were no values "
+          f"& {singlets_idx} samples cause their was just 1 timestep "
+          f"& {hlstd_nan_idx} samples with missing {HLSTD_OUT} "
+          f"& {thermal_nan_idx} samples with missing thermal")
+    total_ts = kept_timesteps + cloud_dropped_idx + partial_dropped_idx
+    if total_ts:
+        print(f"  timesteps: {kept_timesteps} kept, "
+              f"{cloud_dropped_idx} dropped with ALL bands NoData "
+              f"({100*cloud_dropped_idx/total_ts:.1f} %, QAI masking), "
+              f"{partial_dropped_idx} dropped with SOME bands NoData "
+              f"({100*partial_dropped_idx/total_ts:.1f} %, per-band outlier detection "
+              f"- ABOVE_NOISE/BELOW_NOISE)")
 
 
 
