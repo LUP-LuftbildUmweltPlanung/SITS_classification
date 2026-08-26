@@ -4,7 +4,7 @@ Created on Tue Aug 22 20:30:26 2023
 
 @author: benjaminstoeckigt
 """
-
+from force import SCREEN_QAI, FORCE_IMAGE, run_force
 import os
 import subprocess
 import time
@@ -15,6 +15,7 @@ import geopandas as gpd
 import re
 import json
 from pathlib import Path
+
 def generate_input_feature_line(tif_path, num_layers):
     sequence = ' '.join(str(i) for i in range(1, num_layers + 1))
     return f"INPUT_FEATURE = {tif_path} {sequence}"
@@ -102,13 +103,10 @@ def force_class_pre(preprocess_params,aoi):
 
     shutil.copy(f"{force_skel}/datacube-definition.prj",f"{temp_folder}/{project_name}/FORCE/{basename}/datacube-definition.prj")
 
-    cmd = f"sudo docker run -v {local_dir} -v {force_dir} davidfrantz/force:latest " \
+    cmd = f"sudo docker run --rm -v {local_dir} -v {force_dir} {FORCE_IMAGE} " \
            f"force-tile-extent {aoi} -d {force_skel} -a {temp_folder}/{project_name}/FORCE/{basename}/tile_extent.txt"
 
-    if preprocess_params["hold"] == True:
-        subprocess.run(['xterm','-hold','-e', cmd], stderr=subprocess.DEVNULL)
-    else:
-        subprocess.run(['xterm', '-e', cmd], stderr=subprocess.DEVNULL)
+    run_force(cmd, preprocess_params["hold"])
 
     subprocess.run(['sudo','chmod','-R','777',f"{temp_folder}/{project_name}/FORCE/{basename}"])
 
@@ -118,24 +116,19 @@ def force_class_pre(preprocess_params,aoi):
     subprocess.run(['sudo', 'chmod', '-R', '777', f"{mask_folder}"])
 
     shutil.copy(f"{force_skel}/datacube-definition.prj",f"{mask_folder}/{project_name}/{basename}/datacube-definition.prj")
-    cmd = f"sudo docker run -v {local_dir} davidfrantz/force:latest " \
+    cmd = f"sudo docker run --rm -v {local_dir} {FORCE_IMAGE} " \
           f"force-cube -o {mask_folder}/{project_name}/{basename} " \
           f"{aoi}"
 
-    if preprocess_params["hold"] == True:
-        subprocess.run(['xterm','-hold','-e', cmd], stderr=subprocess.DEVNULL)
-    else:
-        subprocess.run(['xterm', '-e', cmd], stderr=subprocess.DEVNULL)
+    run_force(cmd, preprocess_params["hold"])
+
     subprocess.run(['sudo','chmod','-R','777',f"{mask_folder}/{project_name}/{basename}"])
 
     ###mask mosaic
-    cmd = f"sudo docker run -v {local_dir} davidfrantz/force:latest " \
+    cmd = f"sudo docker run --rm -v {local_dir} {FORCE_IMAGE} " \
           f"force-mosaic {mask_folder}/{project_name}/{basename}"
 
-    if preprocess_params["hold"] == True:
-        subprocess.run(['xterm','-hold','-e', cmd], stderr=subprocess.DEVNULL)
-    else:
-        subprocess.run(['xterm', '-e', cmd], stderr=subprocess.DEVNULL)
+    run_force(cmd, preprocess_params["hold"])
 
     subprocess.run(['sudo','chmod','-R','777',f"{temp_folder}/{project_name}/FORCE/{basename}"])
 
@@ -171,38 +164,42 @@ def force_class(preprocess_params, aoi, DATE_RANGE, X_TILE_RANGE, Y_TILE_RANGE):
 
     tsa_param = f"{temp_folder}/{project_name}/FORCE/{basename}/tsa.prm"
     param_cmd = (
-        f'sudo docker run -v {local_dir} -v {force_dir} -u "$(id -u):$(id -g)" '
-        f'davidfrantz/force:latest force-parameter {tsa_param} TSA'
+        f'sudo docker run --rm -v {local_dir} -v {force_dir} -u "$(id -u):$(id -g)" '
+        f'{FORCE_IMAGE} force-parameter {tsa_param} TSA'
     )
     subprocess.run(['bash', '-lc', param_cmd], check=True)
     # Define replacements
     replacements = {
         # INPUT/OUTPUT DIRECTORIES
-        f'DIR_LOWER = NULL':f'DIR_LOWER = {force_dir.split(":")[0]}/FORCE/C1/L2/ard',
-        f'DIR_HIGHER = NULL':f'DIR_HIGHER = {temp_folder}/{project_name}/FORCE/{basename}/tiles_tss',
-        f'DIR_PROVENANCE = NULL':f'DIR_PROVENANCE = {temp_folder}/{project_name}/FORCE/{basename}/provenance',
+        # INPUT/OUTPUT DIRECTORIES
+        f'DIR_LOWER = NULL': f'DIR_LOWER = {force_dir.split(":")[0]}/C1/L2/ard',
+        f'DIR_HIGHER = NULL': f'DIR_HIGHER = {temp_folder}/{project_name}/FORCE/{basename}/tiles_tss',
+        f'DIR_PROVENANCE = NULL': f'DIR_PROVENANCE = {temp_folder}/{project_name}/FORCE/{basename}/provenance',
         # MASKING
-        f'DIR_MASK = NULL':f'DIR_MASK = {mask_folder}/{project_name}/{basename}',
-        f'BASE_MASK = NULL':f'BASE_MASK = {os.path.basename(aoi).replace(".shp",".tif")}',
+        f'DIR_MASK = NULL': f'DIR_MASK = {mask_folder}/{project_name}/{basename}',
+        f'BASE_MASK = NULL': f'BASE_MASK = {os.path.basename(aoi).replace(".shp", ".tif")}',
         # PARALLEL PROCESSING
-        f'NTHREAD_READ = 8':f'NTHREAD_READ = {preprocess_params["NTHREAD_READ"]}',
-        f'NTHREAD_COMPUTE = 22':f'NTHREAD_COMPUTE = {preprocess_params["NTHREAD_COMPUTE"]}',
-        f'NTHREAD_WRITE = 4':f'NTHREAD_WRITE = {preprocess_params["NTHREAD_WRITE"]}',
+        f'NTHREAD_READ = 8': f'NTHREAD_READ = {preprocess_params["NTHREAD_READ"]}',
+        f'NTHREAD_COMPUTE = 22': f'NTHREAD_COMPUTE = {preprocess_params["NTHREAD_COMPUTE"]}',
+        f'NTHREAD_WRITE = 4': f'NTHREAD_WRITE = {preprocess_params["NTHREAD_WRITE"]}',
+        f'STREAMING = FALSE':f'STREAMING = TRUE',
         # PROCESSING EXTENT AND RESOLUTION
-        f'X_TILE_RANGE = 0 0':f'X_TILE_RANGE = {X_TILE_RANGE} {X_TILE_RANGE}',
-        f'Y_TILE_RANGE = 0 0':f'Y_TILE_RANGE = {Y_TILE_RANGE} {Y_TILE_RANGE}',
-        f'BLOCK_SIZE = 0':f'BLOCK_SIZE = {preprocess_params["BLOCK_SIZE"]}',
+        f'X_TILE_RANGE = 0 0': f'X_TILE_RANGE = {X_TILE_RANGE} {X_TILE_RANGE}',
+        f'Y_TILE_RANGE = 0 0': f'Y_TILE_RANGE = {Y_TILE_RANGE} {Y_TILE_RANGE}',
+        f'TARGET_SENSOR = LNDLG': f'TARGET_SENSOR = SEN2L',
+        f'CHUNK_SIZE = 0 0': f'CHUNK_SIZE = 30000 3000',
+        f'BLOCK_SIZE = 0': f'BLOCK_SIZE = {preprocess_params["BLOCK_SIZE"]}',
         # SENSOR ALLOW-LIST
-        f'SENSORS = LND08 LND09 SEN2A SEN2B':f'SENSORS = {preprocess_params["Sensors"]}',
+        f'SENSORS = LND08 LND09 SEN2A SEN2B SEN2C':f'SENSORS = {preprocess_params["Sensors"]}',
         f'SPECTRAL_ADJUST = FALSE':f'SPECTRAL_ADJUST = {preprocess_params["SPECTRAL_ADJUST"]}',
         # QAI SCREENING
-        f'SCREEN_QAI = NODATA CLOUD_OPAQUE CLOUD_BUFFER CLOUD_CIRRUS CLOUD_SHADOW SNOW SUBZERO SATURATION':f'SCREEN_QAI = NODATA CLOUD_OPAQUE CLOUD_BUFFER CLOUD_CIRRUS CLOUD_SHADOW SNOW SUBZERO SATURATION',
-        f'ABOVE_NOISE = 3':f'ABOVE_NOISE = {preprocess_params["ABOVE_NOISE"]}',
-        f'BELOW_NOISE = 1':f'BELOW_NOISE = {preprocess_params["BELOW_NOISE"]}',
+        f'SCREEN_QAI = NODATA CLOUD_OPAQUE CLOUD_BUFFER CLOUD_CIRRUS CLOUD_SHADOW SNOW SUBZERO SATURATION':f'SCREEN_QAI = {SCREEN_QAI}',
+        f'ABOVE_NOISE = 0':f'ABOVE_NOISE = {preprocess_params["ABOVE_NOISE"]}',
+        f'BELOW_NOISE = 0':f'BELOW_NOISE = {preprocess_params["BELOW_NOISE"]}',
         # PROCESSING TIMEFRAME
         f'DATE_RANGE = 2010-01-01 2019-12-31':f'DATE_RANGE = {DATE_RANGE}',
         # SPECTRAL INDEX
-        f'INDEX = NDVI EVI NBR':f'INDEX = {preprocess_params["Indices"]}',
+        f'INDEX = NDVI EVI NBR RED NIR':f'INDEX = {preprocess_params["Indices"]}',
         f'OUTPUT_TSS = FALSE':f'OUTPUT_TSS = {OUTPUT_TSS}',
         # INTERPOLATION PARAMETERS
         f'INTERPOLATE = RBF':f'INTERPOLATE = {preprocess_params["INTERPOLATE"]}',
@@ -215,12 +212,9 @@ def force_class(preprocess_params, aoi, DATE_RANGE, X_TILE_RANGE, Y_TILE_RANGE):
 
     subprocess.run(['sudo','chmod','-R','777',f"{temp_folder}/{project_name}/FORCE/{basename}"])
 
-    cmd = f"sudo docker run -it -v {local_dir} -v {force_dir} davidfrantz/force:latest " \
+    cmd = f"sudo docker run --rm -v {local_dir} -v {force_dir} {FORCE_IMAGE} " \
           f"force-higher-level {temp_folder}/{project_name}/FORCE/{basename}/tsa.prm"
 
-    if preprocess_params["hold"] == True:
-        subprocess.run(['xterm', '-hold', '-e', cmd], stderr=subprocess.DEVNULL)
-    else:
-        subprocess.run(['xterm', '-e', cmd], stderr=subprocess.DEVNULL)
+    run_force(cmd, preprocess_params["hold"])
 
     subprocess.run(['sudo', 'chmod', '-R', '777', f"{temp_folder}/{project_name}/FORCE/{basename}"])

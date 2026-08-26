@@ -9,17 +9,14 @@ Created on Tue Aug 22 20:30:26 2023
 import sys
 sys.path.append("./models")
 
-import hashlib
 import numpy as np
 import torch
 import random
 import time
 from pathlib import Path
-import platform
-import socket
-import subprocess
 import glob
 
+from pytorch.utils.describe_model import describe_model
 from pytorch.models.TransformerEncoder import TransformerEncoder
 from pytorch.models.multi_scale_resnet import MSResNet
 from pytorch.models.TempCNN import TempCNN
@@ -30,136 +27,49 @@ from torch.utils.data.sampler import RandomSampler, SequentialSampler
 from pytorch.utils.logger import Logger
 from pytorch.utils.mlflow_logger import MLflowLogger
 from pytorch.utils.scheduled_optimizer import ScheduledOptim
-from pytorch.utils.hw_monitor import HWMonitor, disk_info, squeeze_hw_info
+from pytorch.utils.hw_monitor import HWMonitor, squeeze_hw_info
 import torch.optim as optim
-import os, json
-import shutil
+import os
 from config_hyperparameter import hyperparameter_config, hyperparameter_tune
 import optuna
 from optuna.trial import TrialState
 from torch.nn.utils.rnn import pad_sequence
-from pytorch.utils.augmentation import time_warp, plot, apply_scaling, apply_augmentation
-
-SENSITIVE_KEY_PARTS = (
-    "password",
-    "secret",
-    "token",
-    "key",
-    "credential",
-    "access_key",
-    "private",
-)
+from pytorch.utils.augmentation import apply_augmentation, year_shifting, apply_band_gain
+from pytorch.utils.hl_gauss import HLGauss
+from tracking.mlflow_setup import load_mlflow_server_config, get_mlflow_logging_context
+from tracking.artifacts import (write_json, summarize_numeric_row,
+                                build_artifact_manifest, prepare_run_artifacts,
+                                get_model_config, get_preprocess_signature)
 
 def sanitize_response_normalization(args):
-    if args.get('response') == 'classification' and args.get('norm_factor_response') is not None:
-        print("Ignoring norm_factor_response for classification targets.")
+    if args.get('response') in ('classification', 'regression_hlgauss') and args.get('norm_factor_response') is not None:
+        print(f"Ignoring norm_factor_response for {args['response']} targets.")
         args['norm_factor_response'] = None
     return args
 
-def load_mlflow_server_config(args_train):
-    if not args_train.get("use_mlflow", False):
-        return
+def restrict_to_aois(dataset, meta_csv, keep_aois):
+    """Subset a Dataset to samples from a list of AOIs (city-count ablation).
 
-    try:
-        import mlflow_config as mlflow_server_config
-    except ImportError:
-        return
-
-    tracking_uri = getattr(mlflow_server_config, "MLFLOW_TRACKING_URI", None)
-    if tracking_uri is None:
-        tracking_uri = os.environ.get("MLFLOW_TRACKING_URI")
-
-    if tracking_uri:
-        args_train["mlflow_tracking_uri"] = tracking_uri
-
-    config_experiment = getattr(mlflow_server_config, "MLFLOW_EXPERIMENT_NAME", None)
-    if config_experiment:
-        args_train["mlflow_experiment"] = config_experiment
-
-    config_run_name = getattr(mlflow_server_config, "MLFLOW_RUN_NAME", None)
-    if config_run_name and not args_train.get("mlflow_run_name"):
-        args_train["mlflow_run_name"] = config_run_name
-
-    print(f"Using MLflow tracking URI from mlflow_config.py: {args_train.get('mlflow_tracking_uri')}")
-
-
-def to_serializable(value):
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, dict):
-        return {str(key): to_serializable(val) for key, val in value.items()}
-    if isinstance(value, (list, tuple, set)):
-        return [to_serializable(val) for val in value]
-    if isinstance(value, np.generic):
-        return value.item()
-    if hasattr(value, "detach"):
-        value = value.detach().cpu()
-    if hasattr(value, "tolist"):
+    dataset.ids are CSV paths; the file stem is the global_idx in meta.csv.
+    """
+    import pandas as pd
+    meta = pd.read_csv(meta_csv).set_index("global_idx")
+    keep = []
+    for i, path in enumerate(dataset.ids):
         try:
-            return value.tolist()
-        except Exception:
-            pass
-    return str(value)
-
-
-def is_sensitive_key(key):
-    key_str = str(key).lower()
-    return any(part in key_str for part in SENSITIVE_KEY_PARTS)
-
-
-def sanitize_for_logging(value, parent_key=None):
-    if parent_key is not None and is_sensitive_key(parent_key):
-        return "***REDACTED***"
-    if isinstance(value, dict):
-        return {
-            str(key): sanitize_for_logging(val, parent_key=key)
-            for key, val in value.items()
-        }
-    if isinstance(value, (list, tuple, set)):
-        return [sanitize_for_logging(item, parent_key=parent_key) for item in value]
-    return to_serializable(value)
-
-
-def write_json(path, payload):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, 'w') as file:
-        json.dump(sanitize_for_logging(payload), file, indent=4, sort_keys=True)
-
-
-def summarize_numeric_row(row):
-    summary = {}
-    for key, value in row.items():
-        if key in ["epoch", "iteration", "mode"]:
+            gid = int(os.path.splitext(os.path.basename(str(path)))[0])
+        except ValueError:
             continue
-        scalar = None
-        if hasattr(value, "detach"):
-            value = value.detach().cpu()
-        if hasattr(value, "item"):
-            try:
-                scalar = value.item()
-            except (TypeError, ValueError):
-                scalar = None
-        if scalar is None:
-            try:
-                arr = np.array(value)
-                if arr.size == 1:
-                    scalar = arr.reshape(-1)[0]
-            except Exception:
-                scalar = None
-        if scalar is None:
-            continue
-        if isinstance(scalar, np.generic):
-            scalar = scalar.item()
-        if isinstance(scalar, (float, np.floating)) and (np.isnan(scalar) or np.isinf(scalar)):
-            continue
-        if isinstance(scalar, (int, float, np.integer, np.floating)):
-            summary[key] = float(scalar)
-    return summary
+        if gid in meta.index and meta.loc[gid, "aoi"] in keep_aois:
+            keep.append(i)
+    if not keep:
+        raise ValueError(f"no samples left after restricting to AOIs: {keep_aois}")
+    print(f"AOI restriction: {len(keep)} of {len(dataset.ids)} samples "
+          f"from {len(keep_aois)} AOIs")
+    return torch.utils.data.Subset(dataset, keep)
 
 
-def split_has_samples(root_path, include_thermal=False):
+def split_has_samples(root_path, include_thermal=False, include_std=False):
     csv_files = glob.glob(os.path.join(root_path, "csv", "*.csv"))
     if len(csv_files) > 0:
         return True
@@ -168,8 +78,9 @@ def split_has_samples(root_path, include_thermal=False):
     required_files = ["y.npy", "ndims.npy", "sequencelengths.npy", "ids.npy", "X.pkl", "doy.pkl"]
     if include_thermal:
         required_files.append("thermal_time.pkl")
+    if include_std:
+        required_files.append("std.npy")
     return all(os.path.exists(os.path.join(cache_root, filename)) for filename in required_files)
-
 
 def random_train_valid_split(train_dataset, partition, split_ratio):
     total_size = len(train_dataset)
@@ -198,237 +109,13 @@ def random_train_valid_split(train_dataset, partition, split_ratio):
     return train_subset, valid_subset
 
 
-def get_git_metadata(project_root):
-    metadata = {
-        "commit": None,
-        "branch": None,
-        "is_dirty": None,
-    }
-    try:
-        metadata["commit"] = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            cwd=project_root,
-            text=True,
-        ).strip()
-        metadata["branch"] = subprocess.check_output(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=project_root,
-            text=True,
-        ).strip()
-        metadata["is_dirty"] = bool(
-            subprocess.check_output(
-                ["git", "status", "--porcelain"],
-                cwd=project_root,
-                text=True,
-            ).strip()
-        )
-    except Exception:
-        pass
-    return metadata
 
-
-def get_environment_metadata(project_root):
-    environment = {
-        "timestamp_utc": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-        "hostname": socket.gethostname(),
-        "platform": platform.platform(),
-        "python_version": sys.version,
-        "torch_version": torch.__version__,
-        "numpy_version": np.__version__,
-        "cuda_available": torch.cuda.is_available(),
-        "cuda_device_count": torch.cuda.device_count() if torch.cuda.is_available() else 0,
-        "cwd": os.getcwd(),
-        "project_root": str(project_root),
-        "git": get_git_metadata(project_root),
-    }
-    if torch.cuda.is_available():
-        environment["cuda_device_name"] = torch.cuda.get_device_name(0)
-    return environment
-
-
-def get_model_config(args):
-    model_config = {
-        "model": args["model"],
-        "response": args["response"],
-        "nclasses": args["nclasses"],
-        "input_dims": args["input_dims"],
-        "seqlength": args["seqlength"],
-        "hidden_dims": args["hidden_dims"],
-        "dropout": args["dropout"],
-    }
-    if args["model"] == "rnn":
-        model_config["num_layers"] = args["num_layers"]
-    elif args["model"] == "tempcnn":
-        model_config["kernel_size"] = args["kernel_size"]
-    elif args["model"] == "transformer":
-        model_config["n_layers"] = args["n_layers"]
-        model_config["n_heads"] = args["n_heads"]
-    return model_config
-
-
-def get_preprocess_signature(preprocess_params):
-    return {
-        "time_range": preprocess_params.get("time_range"),
-        "feature_order": preprocess_params.get("feature_order"),
-        "interpolation": preprocess_params.get("Interpolation"),
-        "interpolate_mode": preprocess_params.get("INTERPOLATE"),
-        "int_day": preprocess_params.get("INT_DAY"),
-        "thermal_time": preprocess_params.get("thermal_time"),
-        "start_doy_month": preprocess_params.get("start_doy_month"),
-        "split_method": preprocess_params.get("split_method"),
-        "split_ratio": preprocess_params.get("split_ratio"),
-        "column_name": preprocess_params.get("column_name"),
-    }
-
-
-def get_mlflow_logging_context(args_train):
-    return {
-        "use_mlflow": args_train.get("use_mlflow", False),
-        "tracking_uri": args_train.get("mlflow_tracking_uri"),
-        "experiment_name": args_train.get("mlflow_experiment"),
-        "run_name": args_train.get("mlflow_run_name"),
-    }
-
-
-def get_source_artifact_paths(args_train):
-    project_root = Path(__file__).resolve().parents[1]
-    default_entry_script_path = str((project_root / "class_main_2_train.py").resolve())
-    source_paths = [
-        args_train.get("entry_script_path", default_entry_script_path),
-        str(Path(__file__).resolve()),
-        str((project_root / "pytorch" / "utils" / "trainer.py").resolve()),
-        str((project_root / "pytorch" / "utils" / "mlflow_logger.py").resolve()),
-        str((project_root / "config_hyperparameter.py").resolve()),
-        str((project_root / "requirements.txt").resolve()),
-    ]
-
-    unique_paths = []
-    seen = set()
-    for path in source_paths:
-        if path and path not in seen and os.path.exists(path):
-            unique_paths.append(path)
-            seen.add(path)
-    return unique_paths
-
-
-def build_artifact_manifest(store, entries):
-    manifest_entries = []
-    for entry in entries:
-        local_path = entry.get("path")
-        if not local_path or not os.path.exists(local_path):
-            continue
-        file_hash = hashlib.sha256()
-        with open(local_path, "rb") as file_obj:
-            for chunk in iter(lambda: file_obj.read(1024 * 1024), b""):
-                file_hash.update(chunk)
-        manifest_entries.append(
-            {
-                "category": entry.get("category"),
-                "artifact_path": entry.get("artifact_path"),
-                "basename": os.path.basename(local_path),
-                "local_path": local_path,
-                "size_bytes": os.path.getsize(local_path),
-                "sha256": file_hash.hexdigest(),
-            }
-        )
-    manifest = {
-        "schema_version": 1,
-        "generated_at_utc": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-        "artifact_count": len(manifest_entries),
-        "artifacts": manifest_entries,
-    }
-    manifest_path = os.path.join(store, "artifact_manifest.json")
-    write_json(manifest_path, manifest)
-    return manifest_path
-
-
-def prepare_run_artifacts(args_train, preprocess_params, trial=None):
-    project_root = Path(__file__).resolve().parents[1]
-    store = os.path.join(args_train['store'], args_train['model'])
-    os.makedirs(store, exist_ok=True)
-
-    hyperparameter_keys = set(hyperparameter_config(args_train['model']).keys())
-    resolved_hyperparameters = {
-        key: args_train.get(key)
-        for key in sorted(hyperparameter_keys)
-        if key in args_train
-    }
-    training_parameters = {
-        key: args_train.get(key)
-        for key in sorted(args_train.keys())
-        if key not in hyperparameter_keys and key != "preprocess_params"
-    }
-
-    preprocess_source_path = f'{Path(args_train["data_root"]).parent.parent}/preprocess_settings.json'
-    preprocess_settings_path = os.path.join(store, "preprocess_settings.json")
-    if os.path.exists(preprocess_source_path):
-        try:
-            shutil.copy(preprocess_source_path, preprocess_settings_path)
-        except Exception:
-            print("Couldnt Copy preprocess_settings.json")
-            write_json(preprocess_settings_path, preprocess_params)
-    elif not os.path.exists(preprocess_settings_path):
-        write_json(preprocess_settings_path, preprocess_params)
-
-    preprocess_runtime_path = os.path.join(store, "preprocess_runtime_params.json")
-    hyperparameters_path = os.path.join(store, "hyperparameters.json")
-    training_parameters_path = os.path.join(store, "training_parameters.json")
-    resolved_hyperparameters_path = os.path.join(store, "resolved_hyperparameters.json")
-    run_context_path = os.path.join(store, "run_context.json")
-
-    optuna_context = None
-    if trial is not None:
-        optuna_context = {
-            "trial_number": trial.number,
-            "params": trial.params,
-            "distributions": {key: str(value) for key, value in trial.distributions.items()},
-        }
-
-    write_json(preprocess_runtime_path, preprocess_params)
-    write_json(
-        hyperparameters_path,
-        {key: value for key, value in args_train.items() if key != "preprocess_params"},
-    )
-    write_json(training_parameters_path, training_parameters)
-    write_json(resolved_hyperparameters_path, resolved_hyperparameters)
-    write_json(
-        run_context_path,
-        {
-            "training_parameters": training_parameters,
-            "resolved_hyperparameters": resolved_hyperparameters,
-            "preprocess_params": preprocess_params,
-            "optuna_trial": optuna_context,
-            "environment": get_environment_metadata(project_root),
-        },
-    )
-
-    optuna_trial_path = None
-    if optuna_context is not None:
-        optuna_trial_path = os.path.join(store, f"optuna_trial_{trial.number:03d}.json")
-        write_json(optuna_trial_path, optuna_context)
-
-    return {
-        "store": store,
-        "preprocess_settings_path": preprocess_settings_path,
-        "preprocess_runtime_path": preprocess_runtime_path,
-        "hyperparameters_path": hyperparameters_path,
-        "training_parameters_path": training_parameters_path,
-        "resolved_hyperparameters_path": resolved_hyperparameters_path,
-        "run_context_path": run_context_path,
-        "optuna_trial_path": optuna_trial_path,
-        "resolved_hyperparameters": resolved_hyperparameters,
-        "training_parameters": training_parameters,
-        "source_paths": get_source_artifact_paths(args_train),
-        "model_config": get_model_config(args_train),
-        "preprocess_signature": get_preprocess_signature(preprocess_params),
-        "mlflow_logging": get_mlflow_logging_context(args_train),
-    }
 
 def train_init(args_train, preprocess_params):
 
     args_train["preprocess_params"] = preprocess_params
     args_train["time_range"] = preprocess_params["time_range"] # relevant for relative yearls doy seperation for augmentations
-    args_train["workers"] = 10  # number of CPU workers to load the next batch
+    args_train["workers"] = min(10, os.cpu_count() or 1)  # number of CPU workers to load the next batch
     args_train["project_name"] = preprocess_params["project_name"]
     args_train.setdefault("use_mlflow", False)
     args_train.setdefault("mlflow_tracking_uri", None)
@@ -449,9 +136,10 @@ def train_init(args_train, preprocess_params):
     args_train["store"] = f'{preprocess_params["process_folder"]}/results/_SITSModels/{preprocess_params["project_name"]}/'  # Store Model Data Path
 
     args_train["thermal_time"] = preprocess_params["thermal_time"]
+    args_train["use_std"] = bool(preprocess_params.get("column_name_hlstd"))
     # create hw_monitor output dir if it doesn't exist
     Path(args_train['store'] + '/' + args_train['model'] + '/hw_monitor').mkdir(parents=True, exist_ok=True)
-    args_train["sdb1"] = ["sdb1"]
+    args_train["sdb1"] = None
     args_train["split_method"] = preprocess_params["split_method"]
     args_train["split_ratio"] = preprocess_params["split_ratio"]
 
@@ -582,7 +270,7 @@ def train(trial,args_train):
         args_train.update(new_args)
         sanitize_response_normalization(args_train)
 
-    time.sleep(3)
+    time.sleep(1)
     hwmon_i.stop_averaging()
     avgs = hwmon_i.get_averages()
     squeezed = squeeze_hw_info(avgs)
@@ -592,10 +280,20 @@ def train(trial,args_train):
 
     # load dataset
     train_dataset = prepare_dataset(args_train)
+    #X, y, doy, thermal, std = train_dataset[0]
+    if args_train.get("train_aois"):
+        # data_root = .../_SITSrefdata/{project}/sepfiles/train/
+        # meta.csv sits two levels up, same as preprocess_settings.json
+        meta_csv = os.path.join(
+            Path(args_train["data_root"]).parent.parent, "meta.csv")
+        if not os.path.exists(meta_csv):
+            raise FileNotFoundError(
+                f"train_aois is set but {meta_csv} does not exist")
+        train_dataset = restrict_to_aois(train_dataset, meta_csv, set(args_train["train_aois"]))
 
     # validation dataset is not used for final model training"
     if not args_train["final_training"] and args_train["split_method"] == "user_defined":
-        if split_has_samples(args_train["data_root_val"], include_thermal=args_train['thermal_time'] is not None):
+        if split_has_samples(args_train["data_root_val"],include_thermal=args_train['thermal_time'] is not None,include_std=bool(args_train.get("use_std"))):
             valid_dataset = prepare_dataset(args_train, split="val")
             args_train["validation_source"] = "user_defined"
         else:
@@ -609,6 +307,7 @@ def train(trial,args_train):
                 split_ratio=args_train['split_ratio'],
             )
             args_train["validation_source"] = "random_fallback_from_train"
+
     elif not args_train["final_training"] and args_train["split_method"] in ["random", "random_test", "no_split"]:
         train_dataset, valid_dataset = random_train_valid_split(
             train_dataset,
@@ -625,17 +324,27 @@ def train(trial,args_train):
     time_range = args_train['time_range'][1]
 
     include_thermal = args_train['thermal_time'] is not None
+    include_std = bool(args_train.get("use_std"))
+    if args_train['response'] == "regression_hlgauss" and not include_std:
+        raise ValueError("response='regression_hlgauss' benoetigt std-Werte (preprocess_params['column_name_hlstd'] setzen).")
 
-    traindataloader = torch.utils.data.DataLoader(dataset=train_dataset, sampler=RandomSampler(train_dataset),
-                                                  batch_size=args_train['batchsize'], num_workers=args_train['workers'],
-                                                  collate_fn=lambda batch: collate_fn(batch, p, plotting, time_range, include_thermal))
+    cons_w = float(args_train.get('consistency_weight', 0.0))
+    cons_pert = tuple(args_train.get('consistency_perturbations', ("scaling",)))
+    cons_sigma = float(args_train.get('consistency_scaling_sigma', 0.03))
+
+    traindataloader = torch.utils.data.DataLoader(
+        dataset=train_dataset, sampler=RandomSampler(train_dataset),
+        batch_size=args_train['batchsize'], num_workers=args_train['workers'],
+        collate_fn=lambda batch: collate_fn(batch, p, plotting, time_range,
+                                            include_thermal, include_std,
+                                            cons_w > 0, cons_pert, cons_sigma))
 
     if args_train["final_training"] == True:
         validdataloader = None
     else:
         validdataloader = torch.utils.data.DataLoader(dataset=valid_dataset, sampler=SequentialSampler(valid_dataset),
                                                       batch_size=args_train['batchsize'], num_workers=args_train['workers'],
-                                                      collate_fn=lambda batch: collate_fn_notransform(batch, include_thermal, p=0, plotting=None))
+                                                      collate_fn=lambda batch: collate_fn_notransform(batch, include_thermal, include_std, p=0,plotting=None))
 
     print(f"Training Sample Size: {len(traindataloader.dataset)}")
     if validdataloader is not None:
@@ -645,41 +354,66 @@ def train(trial,args_train):
     args_train["has_validation_data"] = validdataloader is not None
 
     base_dataset = get_underlying_dataset(traindataloader)
-    if args_train['model'] in ["transformer"]:
-        args_train['seqlength'] = args_train['max_seq_length']
-    elif args_train['model'] in ["rnn", "msresnet","tempcnn"]:
-        args_train['seqlength'] = base_dataset.sequencelength
+    args_train['seqlength'] = int(base_dataset.sequencelength)
     # OPTUNA: this is the build_model_custom(trial)
     #model = getModel(args)
     #args_train['nclasses'] = traindataloader.dataset.dataset.dataset.nclasses
     #args_train['input_dims'] = traindataloader.dataset.dataset.dataset.ndims
     args_train['nclasses'] = base_dataset.nclasses
+    if args_train['response'] == "regression_hlgauss":
+        args_train['nclasses'] = args_train['n_bins'] + 2 * args_train['n_pad']
     args_train['input_dims'] = base_dataset.ndims
     args_train["best_model_selection_metric"] = (
-        "valid_mean_f1"
-        if validdataloader is not None and args_train['response'] == 'classification' and args_train['validation_metric'] == 'f1'
-        else "valid_accuracy"
-        if validdataloader is not None and args_train['response'] == 'classification'
-        else "valid_rmse"
-        if validdataloader is not None
-        else "final_epoch_model"
-    )
-    run_artifacts = prepare_run_artifacts(args_train, args_train.get("preprocess_params", {}), trial=trial)
+        f"valid_{args_train['selection_metric']}" if validdataloader is not None
+        else "final_epoch_model")
+    # resolve doy_start before the model config is written
+    if args_train['model'] == "transformer":
+        from datetime import datetime as _dt
+        tr = args_train.get('time_range')
+        args_train['doy_start'] = 0
+        if isinstance(tr, (list, tuple)) and len(tr) > 1:
+            try:
+                args_train['doy_start'] = _dt.strptime(str(tr[1]), "%m-%d").timetuple().tm_yday
+            except ValueError:
+                print(f"WARNING: time_range[1]={tr[1]!r} not parseable as 'MM-DD', doy_start=0")
+        pe_mode = args_train.get('pe_mode', 'thermal_hybrid')
+        has_raster = bool(args_train.get('thermal_time'))
+        if pe_mode in ('thermal', 'thermal_hybrid') and not has_raster:
+            raise ValueError(f"pe_mode='{pe_mode}' requires a thermal_time raster path")
+        if pe_mode == 'calendar' and has_raster:
+            print("WARNING: pe_mode='calendar' - thermal raster is extracted but unused")
+
+    run_artifacts = prepare_run_artifacts(
+        args_train, args_train.get("preprocess_params", {}),
+        model_config=get_model_config(args_train),
+        preprocess_signature=get_preprocess_signature(args_train.get("preprocess_params", {})),
+        mlflow_logging=get_mlflow_logging_context(args_train),
+        trial=trial)
     #print(f"Exemplary Sequence Length: {base_dataset.sequencelength}")
     print(f"Maximum DOY Sequence Length: {args_train['seqlength']}")
     print(f"Input Dims: {args_train['input_dims']}")
-    print(f"Prediction Classes: {len(args_train['classes_lst'])}")
-    print(f"Data Augmentation: {p * 100} % Training Data will be augmented (Single or Double (50/50) of DOY Day Shifting / Zero Out")
-    if include_thermal:
-        print(f"Applying Transformer Model with Thermal Positional Encoding!\n-> GDD Path:{args_train['thermal_time']}")
+    print(f"Output units: {args_train['nclasses']} "
+          f"({'bins' if args_train['response'] == 'regression_hlgauss' else 'classes/outputs'})")
+    if p > 0:
+        print(f"Data augmentation (strength scales with p={p}): "
+              f"band gain N(0, {0.03 * p:.3f}), "
+              f"day shift N(0, {7.0 * p:.1f} d), "
+              f"observation drop |N(0, {0.10 * p:.2f})| - applied to every sample")
     else:
-        print("Applying Transformer Model with Calendar Positional Encoding!")
+        print("Data augmentation: off (p=0)")
+
+    print(f"Positional encoding: pe_mode='{args_train.get('pe_mode')}', "
+          f"pe_combine='{args_train.get('pe_combine', 'add')}'"
+          + (f"\n-> GDD path: {args_train['thermal_time']}" if include_thermal else ""))
 
     model = getModel(args_train)
 
     store = run_artifacts["store"]
 
-    logger = Logger(columns=["accuracy", "mean_f1"], modes=["train", "valid"], rootpath=store)
+    metric_columns = (["accuracy", "mean_f1", "kappa"]
+                      if args_train['response'] == "classification"
+                      else ["rmse", "rmse_w", "r2", "r2_w"])
+    logger = Logger(columns=metric_columns, modes=["train", "valid"], rootpath=store)
     if trial is not None:
         run_name = f"{args_train.get('study_name', args_train.get('project_name', args_train['model']))}_trial_{trial.number:03d}"
     else:
@@ -734,18 +468,46 @@ def train(trial,args_train):
         mlflow_logger.log_artifact(source_path, artifact_path="source")
 
     if args_train['model'] in ["transformer"]:
+
+        describe_model(model, traindataloader, store, verbose=False)
+        decay, no_decay = [], []
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            # 1-D tensors are biases, norm weights and learned queries - no decay there
+            if param.ndim <= 1 or name.endswith(".bias") or "layer_norm" in name or "pool_query" in name:
+                no_decay.append(param)
+            else:
+                decay.append(param)
+
         optimizer = ScheduledOptim(
-            optim.Adam(
-                filter(lambda x: x.requires_grad, model.parameters()),
-                betas=(0.9, 0.98), eps=1e-09, weight_decay=args_train['weight_decay']),
-            model.d_model, args_train['warmup'])
+            torch.optim.Adam(
+                [{"params": decay, "weight_decay": args_train["weight_decay"]},
+                 {"params": no_decay, "weight_decay": 0.0}],
+                betas=(0.9, 0.98), eps=1e-09, lr=0),
+            model.d_model, args_train["warmup"],
+            peak_lr=args_train["learning_rate"])
+
     elif args_train['model'] in ["rnn", "msresnet","tempcnn"]:
         optimizer = optim.Adam(
             filter(lambda x: x.requires_grad, model.parameters()),
             betas=(0.9, 0.999), eps=1e-08, weight_decay=args_train['weight_decay'], lr=args_train['learning_rate'])
     else:
         raise ValueError(args_train['model'] + "no valid model. either 'rnn', 'msresnet', 'transformer', 'tempcnn'")
-
+    hl_gauss = None
+    if args_train['response'] == "regression_hlgauss":
+        hl_gauss = HLGauss(
+            n_bins=args_train['n_bins'],
+            n_pad=args_train['n_pad'],
+            v_min=args_train.get('v_min', 0.0),
+            v_max=args_train.get('v_max', 1.0),
+            sigma_min=args_train['sigma_min'],
+            zero_weight=args_train.get('zero_weight', 1.0),
+            max_weight=args_train.get('max_weight', 1.0),
+        )
+        print(f"HL-Gauss loss: {hl_gauss.total_bins} bins over "
+              f"[{hl_gauss.v_min}, {hl_gauss.v_max}], "
+              f"sigma_min={args_train['sigma_min']}, zero_weight={args_train['zero_weight']}, max_weight={args_train['max_weight']}")
     config = dict(
         epochs=args_train['epochs'],
         learning_rate=args_train['learning_rate'],
@@ -757,12 +519,14 @@ def train(trial,args_train):
         response=args_train['response'],
         norm_factor_response=args_train['norm_factor_response'],
         use_class_weights=args_train['use_class_weights'],
-        validation_metric=args_train['validation_metric'],
+        selection_metric=args_train.get('selection_metric'),
+        consistency_weight=cons_w,
+        hl_gauss=hl_gauss,
         checkpoint_metadata={
             "model_config": run_artifacts["model_config"],
             "preprocess_signature": run_artifacts["preprocess_signature"],
             "mlflow_logging": run_artifacts["mlflow_logging"],
-        },
+            },
     )
 
     trainer = Trainer(trial,model,traindataloader,validdataloader, mlflow_logger=mlflow_logger, **config)
@@ -895,14 +659,8 @@ def train(trial,args_train):
         raise
 
     all_metrics = logger.get_data()
-    metric_name = None
-    metric_mode = None
-    if config['response'] == 'classification':
-        metric_name = 'mean_f1' if args_train['validation_metric'] == 'f1' else 'accuracy'
-        metric_mode = 'max'
-    else:
-        metric_name = 'rmse'
-        metric_mode = 'min'
+    metric_name = args_train['selection_metric']
+    metric_mode = 'max' if metric_name in ('r2', 'r2_w', 'accuracy', 'mean_f1') else 'min'
 
     objective_value = None
     objective_source = None
@@ -951,19 +709,24 @@ def getModel(args):
     if args['model'] == "rnn":
         model = RNN(input_dim=args['input_dims'], nclasses=args['nclasses'], hidden_dims=args["hidden_dims"],
                               num_rnn_layers=args["num_layers"], dropout=args["dropout"], bidirectional=True, response = args['response'])
-    if args['model'] == "msresnet":
+    elif args['model'] == "msresnet":
         model = MSResNet(input_channel=args['input_dims'], layers=[1, 1, 1, 1], num_classes=args['nclasses'], hidden_dims=args["hidden_dims"], response = args['response'])
 
-    if args['model'] == "tempcnn":
+    elif args['model'] == "tempcnn":
         model = TempCNN(input_dim=args['input_dims'], nclasses=args['nclasses'], sequence_length=args['seqlength'], hidden_dims = args["hidden_dims"], dropout=args["dropout"], kernel_size = args['kernel_size'], response = args['response'])
 
     elif args['model'] == "transformer":
+        doy_start = args['doy_start']
         len_max_seq = args['seqlength']
         d_inner = args["hidden_dims"]*4
         model = TransformerEncoder(in_channels=args['input_dims'], len_max_seq=len_max_seq,
             d_word_vec=args["hidden_dims"], d_model=args["hidden_dims"], d_inner=d_inner,
-            n_layers=args["n_layers"], n_head=args['n_heads'], d_k=args["hidden_dims"]//args['n_heads'], d_v=args["hidden_dims"]//args['n_heads'],
-            dropout=args["dropout"], nclasses=args['nclasses'], response = args['response'])
+            n_layers=args["n_layers"], n_head=args['n_heads'],
+            d_k=args["hidden_dims"]//args['n_heads'], d_v=args["hidden_dims"]//args['n_heads'],
+            dropout=args["dropout"], nclasses=args['nclasses'], response=args['response'],
+            pooling=args["pooling"], doy_start=doy_start, pe_mode=args["pe_mode"], pe_combine=args.get("pe_combine", "add"))
+    else:
+        raise ValueError(f"unknown model: {args['model']!r} (rnn, msresnet, tempcnn, transformer)")
 
     if torch.cuda.is_available():
         model = model.cuda()
@@ -974,7 +737,7 @@ def getModel(args):
     return model
 
 def prepare_dataset(args, split=None):
-    assert args['response'] in ["regression_sigmoid", "regression", "regression_relu", "classification"]
+    assert args['response'] in ["regression_sigmoid", "regression", "regression_relu", "classification", "regression_hlgauss"]
 
     if args['response'].startswith("regression"):
         args['classes_lst'] = [0]
@@ -982,24 +745,89 @@ def prepare_dataset(args, split=None):
 
     if split is None:
         ref_dataset = Dataset(root=args['data_root'], classes=args['classes_lst'], seed=args['seed'], response=args['response'],
-                              norm=args['norm_factor_features'], norm_response=args['norm_factor_response'], thermal=args["thermal_time"])
+                              norm=args['norm_factor_features'], norm_response=args['norm_factor_response'], thermal=args["thermal_time"], std=args.get("use_std"), pe_mode=args.get("pe_mode", "thermal_hybrid"))
     else:
         ref_dataset = Dataset(root=args['data_root_val'], classes=args['classes_lst'], seed=args['seed'], response=args['response'],
-                              norm=args['norm_factor_features'], norm_response=args['norm_factor_response'], thermal=args["thermal_time"])
+                              norm=args['norm_factor_features'], norm_response=args['norm_factor_response'], thermal=args["thermal_time"], std=args.get("use_std"), pe_mode=args.get("pe_mode", "thermal_hybrid"))
 
     return ref_dataset
 
-def collate_fn(batch, p, plotting, time_range, include_thermal):
+def _split_views(X_list, doy_list, thermal_list, include_thermal):
+    """Split each sample into two disjoint views that both span the full period.
 
-    X_batch, y_batch, doy_batch, thermal_batch = zip(*batch)
-    # Apply augmentation with probability p to each item in the batch
+    Every timestep is randomly assigned to view A or view B. No timestep appears
+    in both views, but both cover the same temporal range.
+    """
+    Xa, Xb, doya, doyb, tha, thb = [], [], [], [], [], []
+
+    for i, (X, doy) in enumerate(zip(X_list, doy_list)):
+        T = X.size(0)
+        if T < 2:
+            # degenerate: single observation goes into both views
+            idx_a = idx_b = torch.arange(T)
+        else:
+            sel = torch.rand(T) < 0.5
+            if bool(sel.all()) or bool((~sel).all()):
+                # fall back to strict alternation if the coin flip degenerated
+                sel = torch.arange(T) % 2 == 0
+            idx_a = torch.nonzero(sel, as_tuple=True)[0]
+            idx_b = torch.nonzero(~sel, as_tuple=True)[0]
+
+        Xa.append(X[idx_a]);     Xb.append(X[idx_b])
+        doya.append(doy[idx_a]); doyb.append(doy[idx_b])
+        if include_thermal:
+            th = thermal_list[i]
+            tha.append(th[idx_a]); thb.append(th[idx_b])
+        else:
+            tha.append(None); thb.append(None)
+
+    return [Xa, doya, tha], [Xb, doyb, thb]
+
+
+def _perturb_view(view, perturbations, time_range, sigma):
+    """Apply per-view perturbations in place.
+
+    """
+    X_list, doy_list, th_list = view
+
+    for i in range(len(X_list)):
+        if "scaling" in perturbations:
+            # per-band gain per view and sample, mimicking calibration offsets
+            X_list[i] = apply_band_gain(X_list[i], sigma=sigma)
+
+        if "shift" in perturbations:
+            if th_list[i] is None:
+                doy_list[i] = year_shifting(doy_list[i], time_range, shift_range=16)
+            else:
+                doy_list[i], th_list[i] = year_shifting(
+                    doy_list[i], time_range, shift_range=16, thermal=th_list[i])
+
+    return view
+
+
+def _pad_view(view, include_thermal):
+    """Pad one view and build its mask."""
+    X_list, doy_list, th_list = view
+    X_pad = pad_sequence(X_list, batch_first=True, padding_value=0)
+    doy_pad = pad_sequence(doy_list, batch_first=True, padding_value=0)
+    th_pad = pad_sequence(th_list, batch_first=True, padding_value=0) if include_thermal else None
+
+    lengths = torch.tensor([x.size(0) for x in X_list], dtype=torch.long)
+    mask = torch.arange(X_pad.size(1))[None, :] < lengths[:, None]
+    return X_pad, doy_pad, th_pad, mask
+
+
+def collate_fn(batch, p, plotting, time_range, include_thermal, include_std,
+               consistency=False, perturbations=("sampling",), scaling_sigma=0.03):
+
+    X_batch, y_batch, doy_batch, thermal_batch, std_batch = zip(*batch)
     thermal_batch_augmented = []
     X_batch_augmented = []
     doy_batch_augmented = []
-
-    # Check if thermal_batch is None, if so, create a list of None values with the same length as X_batch
-    if thermal_batch is None:
-        thermal_batch = [None] * len(X_batch)
+    # separate stream for the consistency views: same perturbations, but without
+    # dropping observations - the disjoint split already halves the series, and
+    # dropping on top would leave ~35 % of the original timesteps
+    X_batch_views, doy_batch_views, thermal_batch_views = [], [], []
 
     for X, doy, thermal in zip(X_batch, doy_batch, thermal_batch):
         X_aug, doy_aug, thermal_aug = apply_augmentation(X, doy, thermal, p, plotting, time_range)
@@ -1008,27 +836,53 @@ def collate_fn(batch, p, plotting, time_range, include_thermal):
         X_batch_augmented.append(X_aug)
         doy_batch_augmented.append(doy_aug)
 
+        if consistency:
+            X_v, doy_v, th_v = apply_augmentation(X, doy, thermal, p, None, time_range,
+                                                  drop_observations=False)
+            X_batch_views.append(X_v)
+            doy_batch_views.append(doy_v)
+            if include_thermal:
+                thermal_batch_views.append(th_v)
 
     X_padded = pad_sequence(X_batch_augmented, batch_first=True, padding_value=0)
     doy_padded = pad_sequence(doy_batch_augmented, batch_first=True, padding_value=0)
     y_padded = torch.stack(y_batch)
 
-    if include_thermal:
-        thermal_padded = pad_sequence(thermal_batch_augmented, batch_first=True, padding_value=0)
-        return X_padded, y_padded, doy_padded, thermal_padded
-    else:
-        return X_padded, y_padded, doy_padded, None
+    thermal_padded = pad_sequence(thermal_batch_augmented, batch_first=True, padding_value=0) if include_thermal else None
+    std_stacked = torch.stack(std_batch) if include_std else None
 
-def collate_fn_notransform(batch, include_thermal, p, plotting):
+    # padding mask: length of real timeseries still known before fusion
+    lengths = torch.tensor([x.size(0) for x in X_batch_augmented], dtype=torch.long)
+    if int(lengths.min()) < 1:
+        raise ValueError("Sample mit 0 Zeitschritten im Batch - pruefe remove_data_entries.")
+    mask = torch.arange(X_padded.size(1))[None, :] < lengths[:, None]   # B x T, True = echt
 
-    X_batch, y_batch, doy_batch, thermal_batch = zip(*batch)
+    views = None
+    if consistency:
+        view_a, view_b = _split_views(X_batch_views, doy_batch_views,
+                                      thermal_batch_views, include_thermal)
+        view_a = _perturb_view(view_a, perturbations, time_range, scaling_sigma)
+        view_b = _perturb_view(view_b, perturbations, time_range, scaling_sigma)
+        views = (_pad_view(view_a, include_thermal),
+                 _pad_view(view_b, include_thermal))
+
+    return X_padded, y_padded, doy_padded, thermal_padded, std_stacked, mask, views
+
+def collate_fn_notransform(batch, include_thermal, include_std, p, plotting):
+
+    X_batch, y_batch, doy_batch, thermal_batch, std_batch = zip(*batch)
 
     X_padded = pad_sequence(X_batch, batch_first=True, padding_value=0)
     doy_padded = pad_sequence(doy_batch, batch_first=True, padding_value=0)
     y_padded = torch.stack(y_batch)
 
-    if include_thermal:
-        thermal_padded = pad_sequence(thermal_batch, batch_first=True, padding_value=0)
-        return X_padded, y_padded, doy_padded, thermal_padded
-    else:
-        return X_padded, y_padded, doy_padded, None
+    thermal_padded = pad_sequence(thermal_batch, batch_first=True, padding_value=0) if include_thermal else None
+    std_stacked = torch.stack(std_batch) if include_std else None
+
+    # padding mask: length of real timeseries still known before fusion
+    lengths = torch.tensor([x.size(0) for x in X_batch], dtype=torch.long)
+    if int(lengths.min()) < 1:
+        raise ValueError("Sample mit 0 Zeitschritten im Validierungsbatch.")
+    mask = torch.arange(X_padded.size(1))[None, :] < lengths[:, None]
+
+    return X_padded, y_padded, doy_padded, thermal_padded, std_stacked, mask, None

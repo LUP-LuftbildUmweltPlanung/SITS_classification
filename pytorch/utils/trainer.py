@@ -1,7 +1,13 @@
 import torch
-from pytorch.utils.classmetric import ClassMetric, RegressionMetric
-from sklearn.metrics import roc_auc_score, auc
+from pytorch.utils.classmetric import ClassMetric, RegressionMetric, regression_metrics
 from pytorch.utils.printer import Printer
+import os
+import numpy as np
+import torch.nn.functional as F
+from pytorch.utils.scheduled_optimizer import ScheduledOptim
+from tqdm import tqdm
+import optuna
+
 
 import sys
 sys.path.append("../models")
@@ -10,22 +16,20 @@ sys.path.append("../models/transformer/TransformerEncoder")
 sys.path.append("models")
 sys.path.append("..")
 
-import os
-import numpy as np
-from pytorch.models.ClassificationModel import ClassificationModel
-import torch.nn.functional as F
-from pytorch.utils.scheduled_optimizer import ScheduledOptim
-import copy
-from tqdm import tqdm
-import optuna
-
-
 def get_underlying_dataset(dataloader):
     ds = dataloader.dataset
     while hasattr(ds, "dataset"):
         ds = ds.dataset
     return ds
 
+def resolve_base_indices(ds):
+    """Map a possibly nested Subset back to indices into the base dataset."""
+    if not isinstance(ds, torch.utils.data.Subset):
+        return None
+    inner = resolve_base_indices(ds.dataset)
+    if inner is None:
+        return list(ds.indices)
+    return [inner[i] for i in ds.indices]
 
 class Trainer():
 
@@ -44,15 +48,28 @@ class Trainer():
                  response = None,
                  norm_factor_response = None,
                  use_class_weights = None,
-                 validation_metric = None,
+                 hl_gauss = None,
                  mlflow_logger = None,
                  checkpoint_metadata = None,
+                 selection_metric=None,
+                 consistency_weight=0.0,
                  **kwargs):
 
+        self.consistency_weight = float(consistency_weight)
         self.norm_factor_response = norm_factor_response
         self.response = response
         self.use_class_weights = use_class_weights
-        self.validation_metric = validation_metric
+        self.selection_metric = selection_metric
+        self.hl_gauss = hl_gauss
+        # value range for the metric edges (frac_low / frac_high, strata)
+        if hl_gauss is not None:
+            self.metric_v_min = float(hl_gauss.v_min)
+            self.metric_v_max = float(hl_gauss.v_max)
+        else:
+            self.metric_v_min = 0.0
+            self.metric_v_max = 1.0
+        if self.hl_gauss is not None and torch.cuda.is_available():
+            self.hl_gauss.to("cuda")
         self.mlflow_logger = mlflow_logger
         self.checkpoint_metadata = checkpoint_metadata or {}
         self.epochs = epochs
@@ -63,25 +80,27 @@ class Trainer():
         self.nclasses = base_dataset.nclasses
         self.ndims = base_dataset.ndims
         self.sequencelength = base_dataset.sequencelength
-        #self.nclasses=traindataloader.dataset.dataset.dataset.nclasses
-        #self.sequencelength=traindataloader.dataset.dataset.dataset.sequencelength
-        #self.ndims = traindataloader.dataset.dataset.dataset.ndims
         self.store = store
         self.valid_every_n_epochs = valid_every_n_epochs
         self.logger = logger
         self.model = model
         self.checkpoint_every_n_epochs = checkpoint_every_n_epochs
         self.early_stopping_smooth_period = 5
-        self.early_stopping_patience = 6
+        self.early_stopping_patience = 10
         self.not_improved_epochs=0
         self.trial = trial
         self.best_metric_name = self._get_monitored_metric_name() if self.validdataloader is not None else None
-        self.best_metric_mode = "max" if self.response == "classification" else "min"
+        self.best_metric_mode = "max" if self.best_metric_name in ("accuracy", "mean_f1", "r2", "r2_w") else "min"
         self.best_metric_value = None
         self.best_epoch = None
         self.best_stats = None
         self.best_model_path = self.get_best_model_name() if self.validdataloader is not None else None
-        #self.early_stopping_metric="kappa"
+        self.valid_ids = None
+        if self.validdataloader is not None:
+            base = get_underlying_dataset(self.validdataloader)
+            idx = resolve_base_indices(self.validdataloader.dataset)
+            ids = np.asarray(base.ids)
+            self.valid_ids = ids if idx is None else ids[np.asarray(idx)]
 
         if optimizer is None:
             self.optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
@@ -90,11 +109,11 @@ class Trainer():
 
         #self.optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
 
-
-        # only save checkpoint if not previously resumed from it
         self.resumed_run = False
 
         self.epoch = 0
+        # plain multiplier on the consistency term, ramped in over warmup - see train_epoch
+        self.consistency_weight = float(consistency_weight)
 
         if self.response == "classification" and self.use_class_weights is not None:
             self.class_weights = self._compute_class_weights()
@@ -102,17 +121,23 @@ class Trainer():
             self.class_weights = None
 
 
+    def _predict_scalar(self, inputs, doy, thermal, mask):
+        """Forward pass returning the scalar prediction (for the consistency loss)."""
+        logits, _, _, _ = self.model.forward(inputs.transpose(1, 2), doy, thermal, mask)
+        if self.response == "regression_hlgauss":
+            return self.hl_gauss.expectation(logits)
+        if self.response == "classification":
+            # compare predicted distributions, not raw logits: logits are shift-invariant
+            # under softmax and their scale grows during training, so MSE on them
+            # penalises meaningless differences with a drifting effective weight
+            return F.softmax(logits, dim=1)
+        return logits.squeeze(1)
+
     def _compute_class_weights(self):
         base_dataset = get_underlying_dataset(self.traindataloader)
 
-        # check for subset
-        ds = self.traindataloader.dataset
-        if isinstance(ds, torch.utils.data.Subset):
-            # only use samples from training (random split)
-            labels = base_dataset.y[ds.indices]
-        else:
-            # use all samples (user_defined split)
-            labels = base_dataset.y
+        idx = resolve_base_indices(self.traindataloader.dataset)
+        labels = base_dataset.y if idx is None else base_dataset.y[np.asarray(idx)]
 
         class_counts = np.bincount(labels.astype(int), minlength=self.nclasses).astype(float)
 
@@ -133,9 +158,13 @@ class Trainer():
         return weights_tensor
 
     def _get_monitored_metric_name(self):
-        if self.response == "classification":
-            return "mean_f1" if self.validation_metric == 'f1' else "accuracy"
-        return "rmse"
+        allowed = (("mean_f1", "accuracy") if self.response == "classification"
+                   else ("rmse", "rmse_w", "r2", "r2_w"))
+        if self.selection_metric not in allowed:
+            raise ValueError(
+                f"selection_metric='{self.selection_metric}' is not valid for "
+                f"response='{self.response}'. Allowed: {allowed}")
+        return self.selection_metric
 
     def _is_better_metric(self, metric_value):
         if metric_value is None:
@@ -166,6 +195,19 @@ class Trainer():
                 self.best_stats[key] = float(value)
             else:
                 self.best_stats[key] = value
+
+        last_valid = getattr(self, "_last_valid", None)
+        if last_valid is not None and self.valid_ids is not None:
+            y_true, y_pred = last_valid
+            if len(self.valid_ids) == len(y_true):
+                import pandas as pd
+                gid = [os.path.splitext(os.path.basename(str(p)))[0] for p in self.valid_ids]
+                pd.DataFrame({"global_idx": gid, "y_true": y_true, "y_pred": y_pred}).to_csv(
+                    os.path.join(self.store, "valid_predictions_best.csv"), index=False)
+            else:
+                print(f"WARNING: valid_ids ({len(self.valid_ids)}) != predictions "
+                      f"({len(y_true)}) - skipping per-sample export")
+
         self.snapshot(self.best_model_path)
         print(
             f"Updated best model at epoch {self.best_epoch} "
@@ -215,7 +257,6 @@ class Trainer():
                 if self.epoch % self.valid_every_n_epochs == 0 or self.epoch==1:
                     self.logger.set_mode("valid")
                     stats = self.valid_epoch(self.validdataloader)
-                    #print(stats)
                     self.logger.log(stats, self.epoch)
                     if self.mlflow_logger is not None:
                         self.mlflow_logger.log_metrics(stats, step=self.epoch, prefix="valid")
@@ -224,31 +265,24 @@ class Trainer():
                     print("")
                     print("###"*10)
 
-                    # Add prune mechanism
-                    if self.trial:
-                        if self.response == 'classification':
-                            metric_value = stats['mean_f1'] if self.validation_metric == 'f1' else stats['accuracy']
-                            self.trial.report(metric_value, self.epoch)
-                        else:
-                            self.trial.report(stats['rmse'], self.epoch)
+                    # Add prune mechanism (only during Optuna trials)
+                    if self.trial is not None:
+                        self.trial.report(stats[self.best_metric_name], self.epoch)
+                        if self.trial.should_prune():
+                            raise optuna.TrialPruned()
 
-                        #if self.trial.should_prune():
-                            #raise optuna.exceptions.TrialPruned()
-
-                if len(self.logger.get_data().loc[self.logger.get_data()["mode"] == "valid"]) > self.early_stopping_smooth_period and self.check_for_early_stopping(smooth_period=self.early_stopping_smooth_period):
-                    if not self.trial:
-                        print()
-                        print(f"Model did not improve in the last {self.early_stopping_smooth_period} epochs. stopping training...")
-                        print("Saving model to {}".format(self.get_model_name()))
-                        self.snapshot(self.get_model_name())
-                        if self.mlflow_logger is not None:
-                            self.mlflow_logger.log_artifact(self.get_model_name(), artifact_path="checkpoints")
-                        #torch.save(self.model, self.get_model_name())
-                        print("Saving log to {}".format(self.get_log_name()))
-                        self.logger.get_data().to_csv(self.get_log_name())
-                        if self.mlflow_logger is not None:
-                            self.mlflow_logger.log_artifact(self.get_log_name(), artifact_path="logs")
-                    return self.logger
+                    if self.check_for_early_stopping():
+                        if not self.trial:
+                            print()
+                            print("Saving model to {}".format(self.get_model_name()))
+                            self.snapshot(self.get_model_name())
+                            if self.mlflow_logger is not None:
+                                self.mlflow_logger.log_artifact(self.get_model_name(), artifact_path="checkpoints")
+                            print("Saving log to {}".format(self.get_log_name()))
+                            self.logger.get_data().to_csv(self.get_log_name())
+                            if self.mlflow_logger is not None:
+                                self.mlflow_logger.log_artifact(self.get_log_name(), artifact_path="logs")
+                        return self.logger
 
             if self.epoch % self.checkpoint_every_n_epochs == 0:
                 if not self.trial:
@@ -265,27 +299,27 @@ class Trainer():
 
         return self.logger
 
-    def check_for_early_stopping(self,smooth_period):
-        log = self.logger.get_data()
-        log = log.loc[log["mode"] == "valid"]
-
-        if self.response == "classification":
-            metric = "mean_f1" if self.validation_metric == 'f1' else "accuracy"
-            early_stopping_condition = log[metric].diff()[-smooth_period:].mean() < 0
-
-        else:
-            metric = "rmse"
-            early_stopping_condition = log[metric].diff()[-smooth_period:].mean() > 0
-
-
-        if early_stopping_condition:
-            self.not_improved_epochs += 1
-            print()
-            print(f"model did not improve: {self.not_improved_epochs} of {self.early_stopping_patience} until early stopping...")
-            return self.not_improved_epochs >= self.early_stopping_patience
-        else:
-            self.not_improved_epochs = 0
+    def check_for_early_stopping(self, smooth_period=None):
+        """stops if 'early_stopping_patience` loops cannot reach new best value"""
+        if self.best_epoch is None:
             return False
+
+        # Anzahl Validierungslaeufe seit dem Bestwert
+        log = self.logger.get_data()
+        valid_epochs = log.loc[log["mode"] == "valid", "epoch"]
+        since_best = int((valid_epochs > self.best_epoch).sum())
+
+        if since_best >= self.early_stopping_patience:
+            print()
+            print(f"no new best value since {since_best} iterations "
+                  f"(best: {self.best_metric_name}={self.best_metric_value:.6f} @ep{self.best_epoch}).")
+            return True
+
+        if since_best > 0:
+            print(f"no new best value: {since_best} of {self.early_stopping_patience} "
+                  f"until stopping (best {self.best_metric_name}="
+                  f"{self.best_metric_value:.6f} @ep{self.best_epoch})")
+        return False
 
 
     def new_epoch(self):
@@ -319,42 +353,74 @@ class Trainer():
                             desc=f"Epoch {epoch}",
                             leave=True)
 
+        y_true_all, y_pred_all = [], []
         for iteration, data in progress_bar:
 
             self.optimizer.zero_grad()
-            inputs, targets, doy, thermal = data
+            inputs, targets, doy, thermal, std, mask, views = data
 
             if torch.cuda.is_available():
                 inputs = inputs.cuda()
                 targets = targets.cuda()
+                mask = mask.cuda()
 
-            if self.model.__class__.__name__ == "TransformerEncoder" and thermal is not None:
-                logprobabilities, deltas, pts, budget = self.model.forward(inputs.transpose(1, 2), doy, thermal)
-            elif self.model.__class__.__name__ == "TransformerEncoder":
-                logprobabilities, deltas, pts, budget = self.model.forward(inputs.transpose(1, 2), doy)
+            if self.model.__class__.__name__ == "TransformerEncoder":
+                logprobabilities, deltas, pts, budget = self.model.forward(
+                    inputs.transpose(1, 2), doy, thermal, mask)
             else:
-                logprobabilities, deltas, pts, budget = self.model.forward(inputs.transpose(1,2))
-            #print(inputs.transpose(1,2))
-            #print(self.model(inputs.transpose(1,2))[0])
+                logprobabilities, deltas, pts, budget = self.model.forward(inputs.transpose(1, 2))
+
+            kl = None
             if self.response == "classification":
                 if self.use_class_weights in ["train", "valid"]:
                     loss = F.nll_loss(logprobabilities, targets, weight=self.class_weights)
                 else:
                     loss = F.nll_loss(logprobabilities, targets)
+            elif self.response == "regression_hlgauss":
+                if torch.cuda.is_available():
+                    std = std.cuda()
+                loss, kl = self.hl_gauss.loss(logprobabilities, targets, std, return_kl=True)
             else:
-                loss = F.mse_loss(logprobabilities.squeeze(1),targets)
-                #loss = F.huber_loss(logprobabilities.squeeze(1), targets, delta=10)
-                # Compute weights
-                # min_weight = 0.4  # Adjust as needed
-                # max_weight = 1.0
-                # weights = min_weight + (max_weight - min_weight) * (torch.abs(targets - 0.5) / 0.5)
-                # loss = (weights * loss).mean()
+                loss = F.mse_loss(logprobabilities.squeeze(1), targets)
+
+            cons_value = 0.0
+            cons_scale = 0.0
+
+            if (self.consistency_weight > 0 and views is not None
+                    and self.model.__class__.__name__ == "TransformerEncoder"):
+                (Xa, doya, tha, maska), (Xb, doyb, thb, maskb) = views
+                if torch.cuda.is_available():
+                    Xa, maska = Xa.cuda(), maska.cuda()
+                    Xb, maskb = Xb.cuda(), maskb.cuda()
+
+                pred_a = self._predict_scalar(Xa, doya, tha, maska)
+                pred_b = self._predict_scalar(Xb, doyb, thb, maskb)
+
+                cons = F.mse_loss(pred_a, pred_b)
+                scale = self.consistency_weight
+                warmup = getattr(self.optimizer, "n_warmup_steps", 0)
+                current = getattr(self.optimizer, "n_current_steps", 0)
+                if warmup:
+                    scale *= min(1.0, current / warmup)
+                loss = loss + scale * cons
+                cons_value = float(cons.detach())
+                cons_scale = scale 
 
             loss.backward()
+            grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
 
             stats = dict(
                 loss=loss,
             )
+            if kl is not None:
+                stats["loss_kl"] = kl.detach()   # comparable across batches, unlike loss
+            if self.consistency_weight > 0:
+                # into the dict BEFORE metric.add, otherwise it is a single-batch value
+                stats["loss_cons"] = torch.as_tensor(cons_value)
+                stats["cons_scale"] = torch.as_tensor(cons_scale)
+
+            stats["grad_norm"] = grad_norm.detach()
+            stats["grad_clipped"] = torch.as_tensor(float(grad_norm > 1.0))
 
 
             if isinstance(self.optimizer,ScheduledOptim):
@@ -362,6 +428,8 @@ class Trainer():
             else:
                 self.optimizer.step()
 
+            if hasattr(self.optimizer, "get_lr"):
+                stats["lr"] = torch.as_tensor(self.optimizer.get_lr())
 
             #print("Shapes:", targets.shape, prediction.shape)
             if self.response == "classification":
@@ -378,7 +446,10 @@ class Trainer():
                 stats = metric.add(stats)
                 # Calculate the MSE and R2 for this iteration
                 targets = targets.detach().cpu().numpy()
-                responses = logprobabilities.squeeze(1).detach().cpu().numpy()
+                if self.response == "regression_hlgauss":
+                    responses = self.hl_gauss.expectation(logprobabilities).detach().cpu().numpy()
+                else:
+                    responses = logprobabilities.squeeze(1).detach().cpu().numpy()
 
                 if self.norm_factor_response == "log10":
                     targets = np.power(10, targets) - 1
@@ -393,16 +464,20 @@ class Trainer():
                 # Add MSE and R2 to the `stats` dictionary
                 stats["r2"] = rmse_r2_stats["r2"]
                 stats["rmse"] = rmse_r2_stats["rmse"]
-
+                y_true_all.append(targets.astype(np.float32))
+                y_pred_all.append(responses.astype(np.float32))
 
             # Updating the progress bar with the latest stats (e.g., loss)
-            if self.response == "classification":
-                if self.validation_metric == 'f1':
-                    progress_bar.set_postfix(loss=stats["loss"].item(), mean_f1=stats["mean_f1"], refresh=True)
-                else: # acc
-                    progress_bar.set_postfix(loss=stats["loss"].item(), acc=stats["accuracy"], refresh=True)
-            else:
-                progress_bar.set_postfix(loss=stats["loss"].item(), rmse=stats["rmse"], refresh=True)
+            # rmse_w/r2_w only exist after the epoch loop (regression_metrics),
+            # so fall back to rmse for the per-iteration progress bar
+            shown = self.best_metric_name if self.best_metric_name in stats else "rmse"
+            progress_bar.set_postfix(
+                loss=stats["loss"].item(), **{shown: stats[shown]}, refresh=True)
+
+        if y_true_all:
+            stats.update(regression_metrics(
+                np.concatenate(y_true_all), np.concatenate(y_pred_all),
+                v_min=self.metric_v_min, v_max=self.metric_v_max))
 
         return stats
 
@@ -415,41 +490,39 @@ class Trainer():
             # Create an instance of RegressionMetric
             metric = RegressionMetric()
 
-
+        y_true_all, y_pred_all = [], []
         with torch.no_grad():
             for iteration, data in enumerate(dataloader):
 
-                inputs, targets, doy, thermal = data
+                inputs, targets, doy, thermal, std, mask, views = data
 
                 if torch.cuda.is_available():
                     inputs = inputs.cuda()
                     targets = targets.cuda()
+                    mask = mask.cuda()
 
-                if self.model.__class__.__name__ == "TransformerEncoder" and thermal is not None:
-                    logprobabilities, deltas, pts, budget = self.model.forward(inputs.transpose(1, 2), doy, thermal)
-                elif self.model.__class__.__name__ == "TransformerEncoder":
-                    logprobabilities, deltas, pts, budget = self.model.forward(inputs.transpose(1, 2), doy)
+                if self.model.__class__.__name__ == "TransformerEncoder":
+                    logprobabilities, deltas, pts, budget = self.model.forward(
+                        inputs.transpose(1, 2), doy, thermal, mask)
                 else:
                     logprobabilities, deltas, pts, budget = self.model.forward(inputs.transpose(1, 2))
 
+                kl = None
                 if self.response == "classification":
                     if self.use_class_weights == "valid":
                         loss = F.nll_loss(logprobabilities, targets, weight=self.class_weights)
                     else:
                         loss = F.nll_loss(logprobabilities, targets)
+                elif self.response == "regression_hlgauss":
+                    if torch.cuda.is_available():
+                        std = std.cuda()
+                    loss, kl = self.hl_gauss.loss(logprobabilities, targets, std, return_kl=True)
                 else:
                     loss = F.mse_loss(logprobabilities.squeeze(1),targets)
-                    #loss = F.huber_loss(logprobabilities.squeeze(1),targets,delta=10)
-                    # Compute weights
-                    # min_weight = 0.4  # Adjust as needed
-                    # max_weight = 1.0
-                    # weights = min_weight + (max_weight - min_weight) * (torch.abs(targets - 0.5) / 0.5)
-                    # loss = (weights * loss).mean()
 
-                stats = dict(
-                    loss=loss,
-                )
-
+                stats = dict(loss=loss,)
+                if kl is not None:
+                    stats["loss_kl"] = kl.detach()
 
                 if self.response == "classification":
                     prediction = self.model.predict(logprobabilities)
@@ -468,7 +541,10 @@ class Trainer():
                     stats = metric.add(stats)
                     # Calculate the MSE and R2 for this iteration
                     targets_vali = targets.detach().cpu().numpy()
-                    responses_vali = logprobabilities.squeeze(1).detach().cpu().numpy()
+                    if self.response == "regression_hlgauss":
+                        responses_vali = self.hl_gauss.expectation(logprobabilities).detach().cpu().numpy()
+                    else:
+                        responses_vali = logprobabilities.squeeze(1).detach().cpu().numpy()
 
                     if self.norm_factor_response == "log10":
                         targets_vali = np.power(10, targets_vali) - 1
@@ -482,8 +558,15 @@ class Trainer():
                     stats["r2"] = rmse_r2_stats["r2"]
                     stats["rmse"] = rmse_r2_stats["rmse"]
 
+                    y_true_all.append(targets_vali.astype(np.float32))
+                    y_pred_all.append(responses_vali.astype(np.float32))
 
-            stats["targets"] = targets.cpu().numpy()
-            stats["inputs"] = inputs.cpu().numpy()
+            if y_true_all:
+                y_true_pooled = np.concatenate(y_true_all)
+                y_pred_pooled = np.concatenate(y_pred_all)
+                stats.update(regression_metrics(
+                    y_true_pooled, y_pred_pooled,
+                    v_min=self.metric_v_min, v_max=self.metric_v_max))
+                self._last_valid = (y_true_pooled, y_pred_pooled)
 
         return stats

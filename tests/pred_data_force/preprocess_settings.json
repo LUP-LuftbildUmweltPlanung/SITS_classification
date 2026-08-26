@@ -1,0 +1,33 @@
+{
+    "time_range": [
+        "3",
+        "06-01"
+    ],
+    "Interpolation": false,
+    "INT_DAY": 10,
+    "Sensors": "SEN2A SEN2B SEN2C",
+    "Indices": "BLUE GREEN RED NIR SWIR1 SWIR2 REDEDGE1 REDEDGE2 REDEDGE3 BROADNIR",
+    "SPECTRAL_ADJUST": "FALSE",
+    "INTERPOLATE": "RBF",
+    "ABOVE_NOISE": 4,
+    "BELOW_NOISE": 1,
+    "NTHREAD_READ": 8,
+    "NTHREAD_COMPUTE": 2,
+    "NTHREAD_WRITE": 2,
+    "BLOCK_SIZE": 3000,
+    "start_doy_month": null,
+    "feature_order": [
+        "BLUE",
+        "GREEN",
+        "RED",
+        "NIR",
+        "SWIR1",
+        "SWIR2",
+        "REDEDGE1",
+        "REDEDGE2",
+        "REDEDGE3",
+        "BROADNIR"
+    ],
+    "thermal_time": "/drive_mount/HL_loss_dev/concatenated_gdd_start20150101_end20260630_3035.tif",
+    "SCREEN_QAI": "NODATA CLOUD_OPAQUE CLOUD_CIRRUS CLOUD_SHADOW SUBZERO SATURATION"
+}

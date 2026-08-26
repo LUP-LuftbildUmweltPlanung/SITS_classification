@@ -6,7 +6,8 @@ Created on Tue Aug 22 20:30:26 2023
 """
 
 from pytorch.train import getModel
-from pytorch.utils.hw_monitor import HWMonitor, disk_info, squeeze_hw_info
+from pytorch.utils.hw_monitor import HWMonitor, squeeze_hw_info
+from pytorch.utils.Dataset import add_cumulative_channel
 from force.force_class_utils_inference import force_class, force_class_pre
 import subprocess
 import time
@@ -20,7 +21,6 @@ from tqdm import tqdm
 import glob
 import json
 import datetime
-import tempfile
 import pandas as pd
 import geopandas as gpd
 from shapely.geometry import Point
@@ -28,13 +28,14 @@ from rasterio.merge import merge
 from rasterio.warp import reproject, Resampling
 from rasterio.mask import mask
 from pytorch.utils.legacy_compat import install_legacy_pickle_compat
+from pytorch.utils.hl_gauss import HLGauss
+from force import SCREEN_QAI, FORCE_IMAGE
 
 def sanitize_response_normalization(args):
-    if args.get("response") == "classification" and args.get("norm_factor_response") is not None:
-        print("Ignoring norm_factor_response for classification predictions.")
+    if args.get("response") in ("classification", "regression_hlgauss") and args.get("norm_factor_response") is not None:
+        print(f"Ignoring norm_factor_response for {args['response']} predictions.")
         args["norm_factor_response"] = None
     return args
-
 
 MODEL_CONFIG_KEYS = {
     "model",
@@ -48,9 +49,57 @@ MODEL_CONFIG_KEYS = {
     "kernel_size",
     "n_layers",
     "n_heads",
+    "pooling",
+    "pe_mode",
+    "pe_combine",
+    "doy_start",
+    "n_bins",
+    "n_pad",
+    "v_min",
+    "v_max",
 }
 
+# minimum number of complete observations a pixel needs to be predicted. Fewer is not a
+# time series; training drops such samples (singlets), inference writes nodata instead
+MIN_OBS = 5
+# rows of a tile read and predicted at once. Memory per block is
+# bands x T x ROW_BLOCK x width x 2 bytes (int16), ~4 GB for 500 rows of a 3-year tile.
+# Can be overridden per run with args_predict["row_block"]. 
+ROW_BLOCK = 500
 
+def apply_clipping(pred, args_predict):
+    """Snap predictions near the range edges to the exact bounds.
+
+    Thresholds are relative to the value range, so the same setting works for
+    [0,1] fractional cover and e.g. [0,40] vegetation height.
+    """
+    v_min = float(args_predict.get("v_min", 0.0))
+    v_max = float(args_predict.get("v_max", 1.0))
+    span = v_max - v_min
+
+    lo = args_predict.get("clip_below")
+    if lo:
+        thr = v_min + float(lo) * span
+        pred = torch.where(pred < thr, torch.full_like(pred, v_min), pred)
+
+    hi = args_predict.get("clip_above")
+    if hi:
+        thr = v_max - float(hi) * span
+        pred = torch.where(pred > thr, torch.full_like(pred, v_max), pred)
+
+    return pred
+
+def check_same_preprocessing(primary_dir, other_dir):
+    """A second model is applied to the time series prepared for the first one, so both
+    must have been trained on the same band order, window and screening."""
+    a = load_preprocess_settings(primary_dir)
+    b = load_preprocess_settings(other_dir)
+    for key in ("feature_order", "time_range", "Interpolation", "INT_DAY", "SCREEN_QAI"):
+        if a.get(key) != b.get(key):
+            raise ValueError(
+                f"{other_dir} was trained with {key}={b.get(key)!r}, the primary model "
+                f"with {a.get(key)!r} - it cannot share the FORCE output of the primary model")
+        
 def merge_model_config(args, model_config):
     if not model_config:
         return args
@@ -59,8 +108,26 @@ def merge_model_config(args, model_config):
             args[key] = value
     return args
 
+def build_hl_gauss(args):
+    """Rekonstruiert die Bin-Geometrie aus Checkpoint bzw. hyperparameters.json."""
+    if args.get("response") != "regression_hlgauss":
+        return None
+    hl = HLGauss(
+        n_bins=args["n_bins"],
+        n_pad=args["n_pad"],
+        v_min=args.get("v_min", 0.0),
+        v_max=args.get("v_max", 1.0),
+    )
+    if args.get("nclasses") not in (None, hl.total_bins):
+        raise ValueError(
+            f"Checkpoint hat nclasses={args['nclasses']}, Bin-Geometrie ergibt {hl.total_bins}. "
+            "Bin-Parameter passen nicht zum Modell.")
+    print(f"HL-Gauss inference: {hl.total_bins} bins over [{hl.v_min}, {hl.v_max}]")
+    return hl
+
 def predict(args_predict):
 
+    # pe_mode is only known after the checkpoint config is merged - see below
     preprocess_params = load_preprocess_settings(os.path.dirname(args_predict["model_path"]))
     preprocess_params["aois"] = args_predict["aois"]
 
@@ -72,6 +139,9 @@ def predict(args_predict):
     time_range = preprocess_params["time_range"]
     preprocess_params["date_ranges"] = [f"{year - int(time_range[0])}-{time_range[1]} {year}-{time_range[1]}" for year in preprocess_params["years"]]
     preprocess_params["hold"] = False
+    preprocess_params["NTHREAD_READ"] = int(args_predict.get("nthread_read", 3))
+    preprocess_params["NTHREAD_COMPUTE"] = int(args_predict.get("nthread_compute", 3))
+    preprocess_params["NTHREAD_WRITE"] = int(args_predict.get("nthread_write", 6))
     preprocess_params["sample"] = False
     preprocess_params["project_name"] = args_predict["project_name"]
     preprocess_params["force_dir"] = args_predict["force_dir"]
@@ -85,42 +155,75 @@ def predict(args_predict):
     project_name = preprocess_params["project_name"]
     proc_folder = args_predict['process_folder'] + "/results"
     hyp = load_hyperparametersplus(os.path.dirname(args_predict["model_path"]))
+    run_keys = {k: args_predict[k] for k in
+                ("project_name", "process_folder", "force_dir", "aois", "years",
+                 "model_path", "model_path2", "model_path3", "reference_folder",
+                 "chunksize", "tmp_cleanup", "probability", "thermal_time_prediction",
+                 "hlg_output_std", "clip_below", "clip_above", "pe_mode")
+                if k in args_predict}
     args_predict.update(hyp)
+    args_predict.update(run_keys)
     sanitize_response_normalization(args_predict)
 
     ###LOADING MODEL
-    assert (args_predict["thermal_time"] is None and args_predict["thermal_time_prediction"] is None) or \
-           (args_predict["thermal_time"] is not None and args_predict["thermal_time_prediction"] is not None), "Different Positional Encoding used for Training and Prediction"
-
-    if args_predict["thermal_time_prediction"] is not None and args_predict["thermal_time"] is not None:
-        print("\nApplying Transformer Model with Thermal Positional Encoding!")
-    else:
-        print("\nApplying Transformer Model with Calendar Positional Encoding!")
     args_predict['store'] = os.path.dirname(args_predict['model_path'])
     model_path = args_predict['model_path']
-    model = load_model(model_path,args_predict)
+    model = load_model(model_path, args_predict)
+
+    # now pe_mode comes from the checkpoint's model_config
+    pe_mode = args_predict.get("pe_mode", "calendar")
+    if pe_mode in ("thermal", "thermal_hybrid") and args_predict["thermal_time_prediction"] is None:
+        raise ValueError(
+            f"checkpoint was trained with pe_mode='{pe_mode}' but no thermal raster given")
+    if pe_mode == "calendar" and args_predict["thermal_time_prediction"] is not None:
+        print("WARNING: pe_mode='calendar' - thermal raster given but unused")
+    print(f"\nApplying Transformer Model with pe_mode='{pe_mode}', "
+          f"pe_combine='{args_predict.get('pe_combine', 'add')}'")
+    args_predict['hl_gauss'] = build_hl_gauss(args_predict)
     model2 = None
 
     if args_predict['model_path2'] is not None:
         args_predict2 = args_predict.copy()
         hyp = load_hyperparametersplus(os.path.dirname(args_predict2["model_path2"]))
+        run_keys = {k: args_predict2[k] for k in
+                    ("project_name", "process_folder", "force_dir", "aois", "years",
+                     "model_path", "model_path2", "model_path3", "reference_folder",
+                     "chunksize", "tmp_cleanup", "probability", "thermal_time_prediction",
+                     "hlg_output_std", "clip_below", "clip_above", "pe_mode")
+                    if k in args_predict2}
         args_predict2.update(hyp)
+        args_predict2.update(run_keys)
         sanitize_response_normalization(args_predict2)
         model_path2 = args_predict2['model_path2']
+        args_predict2['store'] = os.path.dirname(model_path2)
+        check_same_preprocessing(os.path.dirname(model_path), os.path.dirname(model_path2))
         model2 = load_model(model_path2,args_predict2)
+        args_predict2['hl_gauss'] = build_hl_gauss(args_predict2)
     if (args_predict['model_path2'] is not None) and (args_predict['model_path3'] is not None):
         args_predict3 = args_predict.copy()
         hyp = load_hyperparametersplus(os.path.dirname(args_predict3["model_path3"]))
+        run_keys = {k: args_predict3[k] for k in
+                    ("project_name", "process_folder", "force_dir", "aois", "years",
+                     "model_path", "model_path2", "model_path3", "reference_folder",
+                     "chunksize", "tmp_cleanup", "probability", "thermal_time_prediction",
+                     "hlg_output_std", "clip_below", "clip_above", "pe_mode")
+                    if k in args_predict3}
         args_predict3.update(hyp)
+        args_predict3.update(run_keys)
         sanitize_response_normalization(args_predict3)
         model_path3 = args_predict3['model_path3']
+        args_predict3['store'] = os.path.dirname(model_path3)
+        check_same_preprocessing(os.path.dirname(model_path), os.path.dirname(model_path3))
         model3 = load_model(model_path3,args_predict3)
+        args_predict3['hl_gauss'] = build_hl_gauss(args_predict3)
 
     # Save preprocessing settings for prediction
     os.makedirs(f'{temp_folder}/{project_name}/FORCE', exist_ok=True)
     # List of keys you want to save
-    keys_to_save = ["time_range","Interpolation","INT_DAY","Sensors","Indices","SPECTRAL_ADJUST","INTERPOLATE","ABOVE_NOISE","BELOW_NOISE","NTHREAD_READ","NTHREAD_COMPUTE","NTHREAD_WRITE","BLOCK_SIZE","band_names","start_doy_month","feature_order","thermal_time"]  # replace these with the actual keys you want to save
+    keys_to_save = ["time_range","Interpolation","INT_DAY","Sensors","Indices","SPECTRAL_ADJUST","INTERPOLATE","ABOVE_NOISE","BELOW_NOISE","NTHREAD_READ","NTHREAD_COMPUTE","NTHREAD_WRITE","BLOCK_SIZE","band_names","start_doy_month","feature_order","thermal_time","SCREEN_QAI","FORCE_IMAGE"]  # replace these with the actual keys you want to save
     # Create a new dictionary with only the specified keys
+    preprocess_params["SCREEN_QAI"] = SCREEN_QAI
+    preprocess_params["FORCE_IMAGE"] = FORCE_IMAGE
     filtered_params = {key: preprocess_params[key] for key in keys_to_save if key in preprocess_params}
     # Save the filtered dictionary to the JSON file
     with open(f"{temp_folder}/{project_name}/preprocess_settings.json", 'w') as file:
@@ -135,22 +238,23 @@ def predict(args_predict):
             X_TILES, Y_TILES, aoi = force_class_pre(preprocess_params, aoi)
 
             for idx, (X_TILE, Y_TILE) in enumerate(tqdm(zip(X_TILES, Y_TILES), total=len(X_TILES), desc="Overall Progress (Processing FORCE Tiles)", position=0, leave=True)):
-
                 basename = os.path.basename(aoi)
-                args_predict['folder_path'] = f"{temp_folder}/{args_predict['project_name']}/FORCE/{basename}/tiles_tss/X00{X_TILE}_Y00{Y_TILE}"
+                tile_name = f"X{X_TILE:04d}_Y{Y_TILE:04d}"
+                args_predict['folder_path'] = f"{temp_folder}/{args_predict['project_name']}/FORCE/{basename}/tiles_tss/{tile_name}"
 
-                if os.path.exists(args_predict['folder_path']):
-                    continue
 
                 last_iteration = (idx == len(X_TILES) - 1)
-                force_class(preprocess_params, aoi, DATE_RANGE, X_TILE, Y_TILE)
+
+                if not os.path.exists(args_predict['folder_path']):
+                    force_class(preprocess_params, aoi, DATE_RANGE, X_TILE, Y_TILE)
 
                 if not os.path.exists(args_predict['folder_path']):
                     continue
 
+
                 if last_iteration:
                     # create hw_monitor output dir if it doesn't exist
-                    drive_name = ["sdb1"]
+                    drive_name = None
                     Path(os.path.dirname(args_predict['model_path']) + '/hw_monitor').mkdir(parents=True, exist_ok=True)
                     hw_predict_logs_file = os.path.dirname(args_predict['model_path']) + '/hw_monitor/hw_monitor_predict.csv'
                     # Instantiate monitor with a 1-second delay between updates
@@ -167,8 +271,8 @@ def predict(args_predict):
                     reshape_and_save(prediction, tile, args_predict2)
                     os.rename(f"{args_predict['folder_path']}/predicted.tif", f"{args_predict['folder_path']}/predicted2.tif")
                 if (args_predict['model_path2'] is not None) and (args_predict['model_path3'] is not None):
-                    prediction = predict_singlegrid(model3, tile, args_predict2)
-                    reshape_and_save(prediction, tile, args_predict2)
+                    prediction = predict_singlegrid(model3, tile, args_predict3)
+                    reshape_and_save(prediction, tile, args_predict3)
                     os.rename(f"{args_predict['folder_path']}/predicted.tif", f"{args_predict['folder_path']}/predicted3.tif")
 
                 if args_predict["tmp_cleanup"] == True:
@@ -204,16 +308,21 @@ def predict(args_predict):
     print("Processing beendet nach "+str((endzeit-startzeit)/60)+" Minuten")
 
 
-def end_padding(batch_tensor, doy_tensor, thermal_tensor=None):
+def end_padding(batch_tensor, doy_tensor, thermal_tensor=None, valid=None):
     ###################################################################################
     ###################################################################################
-    # Get a mask of non-zero values across the features for each time step
-    non_zero_mask_pad = torch.any(batch_tensor != 0, dim=1)  # Shape: [batch_size, seq_len]
+    # valid: B x T bool from the NoData flags of the source rasters, True = every band
+    # has a value. Same rule as dropna(how='any') in class_run.py. Without it, fall
+    # back to the legacy value heuristic (any non-zero band counts as an observation).
+    if valid is None:
+        non_zero_mask_pad = torch.any(batch_tensor != 0, dim=1)  # Shape: [batch_size, seq_len]
+    else:
+        non_zero_mask_pad = valid.to(batch_tensor.device)
     # Convert the boolean mask to integers for sorting (True -> 1, False -> 0)
     # Count the number of non-zero time steps for each sample
     non_zero_counts = non_zero_mask_pad.sum(dim=1)  # Shape: [batch_size]
     # Get indices that sort non-zero time steps to the front
-    _, indices = torch.sort(non_zero_mask_pad.int(), descending=True, dim=1)  # Shape: [batch_size, seq_len]
+    _, indices = torch.sort(non_zero_mask_pad.int(), descending=True, dim=1, stable=True)
     # Expand indices to match the dimensions of batch_tensor for gathering
     indices_expanded = indices.unsqueeze(1).expand(-1, batch_tensor.size(1),
                                                    -1)  # Shape: [batch_size, features, seq_len]
@@ -234,19 +343,16 @@ def end_padding(batch_tensor, doy_tensor, thermal_tensor=None):
     # Set the padding positions in doy_tensor and thermal_tensor to zeros
     doy_tensor[padding_mask] = 0  # Use your desired padding value if different
     if thermal_tensor is not None:
-        thermal_tensor = torch.gather(thermal_tensor, dim=1, index=indices)
-        thermal_tensor[padding_mask] = 0  # Use your desired padding value if different
+        if thermal_tensor.dim() == 3:  # B x T x C (pe_mode="thermal")
+            idx3 = indices.unsqueeze(-1).expand(-1, -1, thermal_tensor.size(2))
+            thermal_tensor = torch.gather(thermal_tensor, dim=1, index=idx3)
+            thermal_tensor[padding_mask] = 0  # broadcasts over C
+        else:  # B x T
+            thermal_tensor = torch.gather(thermal_tensor, dim=1, index=indices)
+            thermal_tensor[padding_mask] = 0
     ###################################################################################
-    ###################################################################################
-    # Remove time steps where all features are zero
-    # Requirement Sample Size 1
-    # non_zero_mask = torch.any(batch_tensor != 0, dim=1)  # Shape: [1, seq_len]
-    # non_zero_mask = non_zero_mask.squeeze(0)  # Shape: [seq_len]
-    # batch_tensor = batch_tensor[:, :, non_zero_mask]
-    # doy_tensor = doy_tensor[:, non_zero_mask]
-    # if thermal_tensor is not None:
-    #     thermal_tensor = thermal_tensor[:, non_zero_mask]
-    return batch_tensor, doy_tensor, thermal_tensor
+    valid_mask = ~padding_mask                      # B x T, True = real observation
+    return batch_tensor, doy_tensor, thermal_tensor, valid_mask
 
 
 def mosaic_rasters(input_pattern, output_filename):
@@ -291,12 +397,25 @@ def load_model(model_path,args):
 
     # Load a PyTorch model from the given path
     install_legacy_pickle_compat()
-    saved_state = torch.load(model_path, map_location="cpu")
+    saved_state = torch.load(model_path, map_location="cpu", weights_only=False)
     model_state_dict = saved_state["model_state"]
     merge_model_config(args, saved_state.get("model_config"))
-    args['nclasses'] = saved_state.get("nclasses", args.get("nclasses"))
-    args['seqlength'] = saved_state.get("sequencelength", args.get('seqlength', args.get('max_seq_length')))
-    args['max_seq_length'] = args['seqlength']
+    args.setdefault("pooling", "max")
+    cfg = saved_state.get("model_config") or {}
+    print(f"Loaded model_config: {cfg}")
+    if "doy_start" in cfg and args.get("time_range"):
+        try:
+            derived = datetime.datetime.strptime(str(args["time_range"][1]), "%m-%d").timetuple().tm_yday
+            if derived != cfg["doy_start"]:
+                raise ValueError(
+                    f"doy_start mismatch: checkpoint={cfg['doy_start']}, "
+                    f"time_range implies {derived}. Training and prediction windows differ.")
+        except ValueError as exc:
+            if "mismatch" in str(exc):
+                raise
+    if (saved_state.get("model_config") or {}).get("nclasses") is None:
+        args['nclasses'] = saved_state.get("nclasses", args.get("nclasses"))
+    args['seqlength'] = saved_state.get("sequencelength", args.get('seqlength'))
     args['input_dims'] = saved_state.get("ndims", args.get("input_dims"))
     #print(f"Sequence Length: {args['seqlength']}")
     print(f"Input Dims: {args['input_dims']}")
@@ -336,17 +455,13 @@ def load_and_resample_thermal_data(thermal_file_path, bands_data_extent, bands_d
         for i, desc in enumerate(thermal_dataset.descriptions):
             date_to_bands[desc].append(i + 1)
 
-        # Match each required date to a band, even if duplicated
-        matched_bands = [date_to_bands[date][0] if date_to_bands[date] else None for date in required_dates]
-    # with rasterio.open(thermal_file_path) as thermal_dataset:
-    #     # Get the band descriptions and map them to their indices
-    #
-    #     band_to_date = {i + 1: thermal_dataset.descriptions[i] for i in range(thermal_dataset.count)}
-    #
-    #     # Find the bands that match the required doa_dates
-    #     matched_bands = [band for band, date in band_to_date.items() if date in required_dates]
-        if not matched_bands:
-            raise ValueError("No matching bands found in the thermal dataset for the provided DOA dates.")
+        matched_bands = [date_to_bands[date][0] if date_to_bands[date] else None
+                         for date in required_dates]
+        missing = [d for d, b in zip(required_dates, matched_bands) if b is None]
+        if missing:
+            raise ValueError(
+                f"thermal raster has no band for {len(missing)} required dates, "
+                f"e.g. {missing[:5]}")
 
         # Check the nodata value of the thermal dataset
         nodata_value = thermal_dataset.nodata
@@ -376,6 +491,14 @@ def load_and_resample_thermal_data(thermal_file_path, bands_data_extent, bands_d
             dst_nodata=nodata_value   # Set the destination nodata value to the same, or None if no nodata
         )
 
+        if nodata_value is not None:
+            bad = int(np.sum(resampled_thermal_data == nodata_value))
+            if bad:
+                raise ValueError(
+                    f"{bad} thermal nodata cells inside the tile extent. Training drops "
+                    f"samples with missing thermal values; at inference they would enter "
+                    f"the positional encoding as garbage. Extend the GDD raster.")
+
     return resampled_thermal_data, rasterio.transform.from_bounds(*bands_data_extent, resampled_width,
                                                                   resampled_height)
 
@@ -386,6 +509,7 @@ def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None, w
     Return value: bands_data with shape [num_bands, T, H, W]
     """
     bands_data = None
+    valid = None    
     bands_data_transform = None
     bands_data_res = None
     timestamp = None
@@ -410,6 +534,7 @@ def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None, w
                     h, w = src.height, src.width
 
                 bands_data = np.empty((len(order), src.count, h, w), dtype=src_dtype)
+                valid = np.ones((src.count, h, w), dtype=bool)
                 bands_data_transform = (
                     src.window_transform(window) if window is not None else src.transform
                 )
@@ -421,7 +546,11 @@ def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None, w
             else:
                 src.read(out=bands_data[i])
 
-            bands_data[i][bands_data[i] == -9999] = 0
+            # record NoData BEFORE zero-filling: a timestep with any missing band is
+            # not a complete acquisition (FORCE TSA outlier screening is per band)
+            nodata = bands_data[i] == -9999
+            valid &= ~nodata
+            bands_data[i][nodata] = 0
 
             if i == len(order) - 1:
                 timestamp = src.descriptions
@@ -435,6 +564,7 @@ def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None, w
         keep = np.sort(first_idx)
         date_only = date_only[keep]
         bands_data = bands_data[:, keep, :, :]   # entlang T-Achse filtern (jetzt Achse 1)
+        valid = valid[keep]
 
     date_only = date_only.tolist()
     doa_dates = [datetime.datetime.strptime(str(d), '%Y%m%d') for d in date_only]
@@ -456,10 +586,32 @@ def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None, w
         )
         thermal_grid = resampled_thermal_data.astype(np.float32, copy=False)
 
-    return bands_data, doy, thermal_grid
+    return bands_data, doy, thermal_grid, valid
 
 
 def predict_singlegrid(model, tiles, args_predict):
+    """Predict one FORCE tile folder. Returns [H*W, n_out] in row-major pixel order.
+
+    The tile is read in horizontal row blocks (ROW_BLOCK rows each): a whole 3-year
+    tile is bands x T x 3000 x 3000 int16 = 25+ GB, a 500-row block is a tenth of that.
+    """
+    order = args_predict["feature_order"]
+    row_block = int(args_predict.get("row_block", ROW_BLOCK))
+    first = glob.glob(os.path.join(tiles, f"*{order[0]}_*.tif"))
+    if not first:
+        raise FileNotFoundError(f"no *{order[0]}_*.tif in {tiles}")
+    with rasterio.open(first[0]) as src:
+        height, width = src.height, src.width
+
+    predictions = []
+    for r0 in range(0, height, row_block):
+        nrows = min(row_block, height - r0)
+        window = rasterio.windows.Window(col_off=0, row_off=r0, width=width, height=nrows)
+        predictions.append(_predict_window(model, tiles, args_predict, window))
+    return torch.cat(predictions, dim=0)
+
+
+def _predict_window(model, tiles, args_predict, window):
     order = args_predict["feature_order"]
     normalizing_factor = args_predict["norm_factor_features"]
     chunksize = args_predict["chunksize"]
@@ -467,12 +619,14 @@ def predict_singlegrid(model, tiles, args_predict):
     month = int(args_predict['time_range'][1].split('-')[0])
     day = int(args_predict['time_range'][1].split('-')[1])
     thermal_dataset = args_predict["thermal_time_prediction"]
-
-    # data is now returned directly as [num_bands, T, H, W] — no np.stack required
-    data, doy_single, thermal = read_tif_files(tiles, order, year, month, day, thermal_dataset)
+    data, doy_single, thermal, valid = read_tif_files(
+        tiles, order, year, month, day, thermal_dataset, window=window)
 
     num_bands, seq_len, height, width = data.shape
     XY = height * width
+
+    # [T, H, W] -> [XY, T]
+    valid = np.transpose(valid.reshape(seq_len, XY), (1, 0))
 
     if thermal_dataset is not None:
         # thermal dataset is already [T, H, W]; no np.stack is needed
@@ -487,16 +641,20 @@ def predict_singlegrid(model, tiles, args_predict):
     # Move model to the appropriate device
     device = next(model.parameters()).device
 
+    # every pixel of a tile shares the same acquisition dates: build the row once on
+    # the device instead of np.tile-ing (chunksize x T) int64 per chunk and shipping it
+    doy_row = torch.as_tensor(np.asarray(doy_single), dtype=torch.long, device=device)
+
     predictions = []
 
     with torch.no_grad():
         for i in tqdm(range(0, data.shape[0], chunksize), desc=f"Predicting FORCE Tile with Chunksize {chunksize}", position=0, leave=False):
-            batch = data[i:i + chunksize] * normalizing_factor
+            batch = data[i:i + chunksize]                  # int16 view, no copy
+            batch_valid = valid[i:i + chunksize]           # [chunk, T] bool
+            batch_valid = batch_valid & np.any(batch != 0, axis=1)
             if thermal_dataset is not None:
                 batch_thermal = data_thermal[i:i + chunksize]
-            non_zero_mask = np.any(batch != 0, axis=(1, 2))
-            doy = np.array(doy_single)
-            doy = np.tile(doy, (batch.shape[0], 1))
+            non_zero_mask = batch_valid.sum(axis=1) >= MIN_OBS
 
             if args_predict["response"] == "classification" and args_predict["probability"] is True:
                 cls = len(args_predict["classes_lst"])
@@ -510,26 +668,49 @@ def predict_singlegrid(model, tiles, args_predict):
                 cls = 1
                 dtype_out = torch.uint8
                 fill_value = 255
-            else: # regression
+            else:  # regression
                 cls = 1
+                if args_predict.get("hlg_output_std") and args_predict.get("hl_gauss") is not None:
+                    cls += 1
                 dtype_out = torch.float32
                 fill_value = -9999
 
             if not np.any(non_zero_mask):
                 batch_predictions = torch.full((batch.shape[0], cls), fill_value, dtype=dtype_out, device=device)
             else:
-                batch_non_zero = batch[non_zero_mask]
-                doy_non_zero = doy[non_zero_mask]
-                batch_tensor = torch.tensor(batch_non_zero, dtype=torch.float32, device=device)
-                doy_tensor = torch.tensor(doy_non_zero, dtype=torch.long, device=device)
+                # ship the raw int16 and scale on the GPU: multiplying by a python
+                # float on the host promotes the array to float64 and quadruples the
+                # transfer (312 MB instead of 78 MB per chunk at chunksize 25000)
+                batch_tensor = torch.from_numpy(batch[non_zero_mask]).to(
+                    device, non_blocking=True).float() * normalizing_factor
+                doy_tensor = doy_row.unsqueeze(0).expand(
+                    batch_tensor.size(0), -1).contiguous()
+                valid_tensor = torch.from_numpy(
+                    np.ascontiguousarray(batch_valid[non_zero_mask])).to(device)
                 if thermal_dataset is not None:
                     batch_thermal = batch_thermal[non_zero_mask]
-                    thermal_tensor = torch.tensor(batch_thermal, dtype=torch.long, device=device)
-                    batch_tensor, doy_tensor, thermal_tensor = end_padding(batch_tensor, doy_tensor, thermal_tensor)
-                    predictions_non_zero = model(batch_tensor, doy_tensor, thermal_tensor)[0]
+                    if args_predict.get("pe_mode") == "thermal":
+                        batch_thermal = add_cumulative_channel(batch_thermal)
+                    thermal_tensor = torch.from_numpy(
+                        np.ascontiguousarray(batch_thermal)).to(
+                        device, dtype=torch.float32, non_blocking=True)
+                    batch_tensor, doy_tensor, thermal_tensor, valid_mask = end_padding(
+                        batch_tensor, doy_tensor, thermal_tensor, valid=valid_tensor)
                 else:
-                    batch_tensor, doy_tensor, _ = end_padding(batch_tensor, doy_tensor)
-                    predictions_non_zero = model(batch_tensor, doy_tensor,thermal = None)[0]
+                    thermal_tensor = None
+                    batch_tensor, doy_tensor, _, valid_mask = end_padding(batch_tensor, doy_tensor, valid=valid_tensor)
+
+                hl = args_predict.get("hl_gauss")
+                if hl is not None:
+                    hl.to(device)
+
+                out = model(batch_tensor, doy_tensor, thermal_tensor, valid_mask)
+                out = out[0].float()
+                dist_std = None
+                if args_predict["response"] != "classification" and hl is not None:
+                    dist_std = hl.spread(out).unsqueeze(1)
+                    out = hl.expectation(out).unsqueeze(1)
+                predictions_non_zero = out
 
                 # Handle normalization response factor
                 norm_factor_response = args_predict.get("norm_factor_response")
@@ -537,6 +718,15 @@ def predict_singlegrid(model, tiles, args_predict):
                     predictions_non_zero = torch.pow(10, predictions_non_zero) - 1
                 elif norm_factor_response is not None and norm_factor_response != 0:
                     predictions_non_zero = predictions_non_zero / norm_factor_response
+
+                if args_predict["response"] != "classification":
+                    # band 1 only - the spread bands stay untouched
+                    predictions_non_zero = apply_clipping(predictions_non_zero, args_predict)
+
+                    if args_predict.get("hlg_output_std") and dist_std is not None:
+                        predictions_non_zero = torch.cat(
+                            [predictions_non_zero, dist_std], dim=1)
+
 
                 if args_predict["response"] == "classification":
                     if args_predict["probability"] is True:
@@ -575,28 +765,24 @@ def predict_singlegrid(model, tiles, args_predict):
     return torch.cat(predictions, dim=0)
 
 
-def read_tif_file(file_path):
-    with rasterio.open(file_path) as src:
-        # Read the specific band data from the TIFF file
-        band_data = src.read()
-        band_data[band_data == -9999] = 0
-        return band_data
-
-
 def reshape_and_save(predictions, tiles, args_predict):
 
     num_bands = predictions.shape[1]
-
-    if num_bands > 1:
-        reshaped_predictions = predictions.reshape(3000, 3000, num_bands).cpu().numpy()
-        reshaped_predictions = reshaped_predictions.transpose((2, 0, 1))
-    else:
-        reshaped_predictions = predictions.reshape(3000, 3000).cpu().numpy()
 
     existing_tif_path = glob.glob(os.path.join(tiles, "*.tif"))[0]
 
     with rasterio.open(existing_tif_path) as src:
         metadata = src.meta.copy()
+        height, width = src.height, src.width
+
+    # shape comes from the source raster, never from a fixed tile size
+    if predictions.shape[0] != height * width:
+        raise ValueError(f"{predictions.shape[0]} predictions for a {height}x{width} raster")
+    if num_bands > 1:
+        reshaped_predictions = predictions.reshape(height, width, num_bands).cpu().numpy()
+        reshaped_predictions = reshaped_predictions.transpose((2, 0, 1))
+    else:
+        reshaped_predictions = predictions.reshape(height, width).cpu().numpy()
 
     if args_predict["response"] == "classification" and args_predict["probability"] is False:
         reshaped_predictions = reshaped_predictions.astype("uint8")
@@ -609,7 +795,7 @@ def reshape_and_save(predictions, tiles, args_predict):
         metadata.update(dtype=rasterio.uint8, count=num_bands, nodata=255)
     else:
         reshaped_predictions = reshaped_predictions.astype("float32")
-        metadata.update(dtype=rasterio.float32, count=1, nodata=-9999)
+        metadata.update(dtype=rasterio.float32, count=num_bands, nodata=-9999)
 
     output_path = os.path.join(tiles, "predicted.tif")
 
@@ -650,10 +836,6 @@ def predict_csv(model, args_predict):
     folder_path = os.path.join(reference_folder, "sepfiles/test/csv")
     meta_path = os.path.join(reference_folder, "meta.csv")
 
-    # hyp = load_hyperparametersplus(os.path.dirname(args_predict["model_path"]))
-    # args_predict.update(hyp)
-    # model_path = args_predict['model_path']
-    # model = load_model(model_path, args_predict)
 
     order = args_predict["feature_order"]
     # Load metadata once
@@ -689,26 +871,25 @@ def predict_csv(model, args_predict):
         data = pixel_df[order].values
         doy = pixel_df['doy'].values
 
-        # *Handle thermal data if available
-        if args_predict["thermal_time_prediction"] is not None:
-            thermal_data = pixel_df["thermal"].values  # Modify according to how thermal data is structured in your CSV
-            thermal_data = torch.tensor(thermal_data, dtype=torch.float32).unsqueeze(0).to(next(model.parameters()).device)
-
         # Preprocess data for the model
         data = data * args_predict['norm_factor_features']  # Normalize data
         data = torch.tensor(data, dtype=torch.float32).unsqueeze(0)  # Add batch dimension
-        data = data.permute(0, 2, 1)  # This swaps the second and third dimensions
+        data = data.permute(0, 2, 1).to(device)   # This swaps the second and third dimensions
 
-        doy = torch.tensor(doy, dtype=torch.long)
-        data = data.to(device)  # Move data tensor to the correct device
-        doy = doy.to(device)  # Ensure 'doy' tensor is also on the correct device
-        # Predict
+        doy = torch.tensor(doy, dtype=torch.long).unsqueeze(0).to(device)  # 1 x T
+        if args_predict["thermal_time_prediction"] is not None:
+            th = pixel_df["thermal"].values
+            if args_predict.get("pe_mode") == "thermal":
+                th = add_cumulative_channel(th)                # T -> T x 2
+            thermal_data = torch.tensor(th, dtype=torch.float32).unsqueeze(0).to(device)
+        else:
+            thermal_data = None
+
+        # every timestep in the CSV is a real observation
+        valid_mask = torch.ones(1, doy.size(1), dtype=torch.bool, device=device)
+
         with torch.no_grad():
-            if args_predict["thermal_time_prediction"] is not None:
-                prediction = model(data, doy, thermal_data)[0]
-            else:
-                prediction = model(data, doy)[0]
-
+            prediction = model(data, doy, thermal_data, valid_mask)[0]
             # classification
             if args_predict["response"] == "classification":
                 # create column for every class and insert probability value
@@ -750,20 +931,42 @@ def predict_csv(model, args_predict):
                     }
             # Regression
             else:
-                prediction = prediction.squeeze().item()  # Assuming single prediction
+                spread = None
+                if args_predict.get("hl_gauss") is not None:
+                    hl = args_predict["hl_gauss"]
+                    hl.to(prediction.device)
+                    spread = hl.spread(prediction).item()
+                    prediction = hl.expectation(prediction).item()
+                else:
+                    prediction = prediction.squeeze().item()
+
                 if args_predict["norm_factor_response"] == "log10":
                     prediction = 10 ** prediction - 1  # Reverse log10(x + 1) using Python's scalar operations
                 elif args_predict["norm_factor_response"] != None:
                     prediction = prediction / (args_predict["norm_factor_response"])
 
+                v_min = float(args_predict.get("v_min", 0.0))
+                v_max = float(args_predict.get("v_max", 1.0))
+                span = v_max - v_min
+                lo, hi = args_predict.get("clip_below"), args_predict.get("clip_above")
+                if lo and prediction < v_min + float(lo) * span:
+                    prediction = v_min
+                if hi and prediction > v_max - float(hi) * span:
+                    prediction = v_max
+
                 # Create a DataFrame for the new row you want to add
-                new_row_df = pd.DataFrame([{
+                new_row = {
                     'x': row['x'],
                     'y': row['y'],
                     'label': pixel_df['label'].iloc[0],  # Assuming label is constant
                     'prediction': float(prediction),
-                    'aoi': row['aoi']
-                }])
+                    'aoi': row['aoi'],
+                }
+                if spread is not None:
+                    new_row['spread'] = float(spread)          # predicted uncertainty
+                if 'std' in pixel_df.columns:
+                    new_row['ref_std'] = float(pixel_df['std'].iloc[0])   # reference uncertainty
+                new_row_df = pd.DataFrame([new_row])
         # Use concat to add the new row to predictions_df
         predictions_df = pd.concat([predictions_df, pd.DataFrame(new_row_df, index=[0])], ignore_index=True)
         #predictions_df = pd.concat([predictions_df, pd.DataFrame([new_row_df])], ignore_index=True)
