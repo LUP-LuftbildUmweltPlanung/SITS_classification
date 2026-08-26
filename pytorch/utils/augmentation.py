@@ -5,9 +5,7 @@ Created on Tue Aug 22 20:30:26 2023
 @author: benjaminstoeckigt
 """
 
-from scipy.interpolate import CubicSpline, interp1d
 import matplotlib.pyplot as plt
-import time
 import torch
 import numpy as np
 from datetime import datetime
@@ -34,63 +32,18 @@ def convert_start_date_to_doy(doy, start_date_str):
 
     return adjusted_doy, doy_start
 
+def apply_band_gain(X, sigma=0.03):
+    """Per-band multiplicative gain, mimicking calibration and atmospheric offsets.
 
-def apply_scaling(X, doy, time_range, sigma=0.1, sigma_change_freq=365):
+    sigma=0.03 follows the reported Sentinel-2 radiometric calibration uncertainty.
+    Unlike apply_scaling this is per band, not one global factor per year - band-wise
+    is what actually differs between regions, sensors and processing baselines.
     """
-    Apply Gaussian scaling to each band of the time series data, with scale changing every specified frequency of days (default 365).
-
-    Args:
-    X : torch.Tensor
-        Multi-band time series data where each row corresponds to a different day.
-    doy : numpy.array
-        Array containing the day of the year for each observation in X.
-    sigma : float, optional
-        Standard deviation of the normal distribution used for scaling.
-    sigma_change_freq : int, optional
-        Frequency in days at which the scaling factor changes.
-
-    Returns:
-    torch.Tensor
-        Scaled multi-band time series data.
-    """
-    doy, doy_start = convert_start_date_to_doy(doy, time_range)
-
-    # Determine how many years are covered in the data
-    years = int(torch.max(doy).item()) // sigma_change_freq + 1
-    # Generate a unique scale factor for each year
-    alphas = torch.normal(mean=1.0, std=sigma, size=(years,))
-
-    # Apply the appropriate scale factor for each year
-    scaled_X = torch.zeros_like(X)
-    for year in range(years):
-        year_mask = (doy >= year * sigma_change_freq) & (doy < (year + 1) * sigma_change_freq)
-        scaled_X[year_mask] = alphas[year] * X[year_mask]
-
-    return scaled_X
-
-def time_warp(X, sigma=0.001):
-    """Apply the same time warping to each band of a multi-band time series array using a cubic spline."""
-    length = X.shape[0]
-    original_indices = np.linspace(0, length - 1, num=length)
-    num_knots = np.random.randint(3, 6)  # Randomly choosing number of knots for variability
-    knot_positions = np.linspace(0, length - 1, num=num_knots)
-    knot_values = knot_positions + np.random.normal(loc=0, scale=sigma * length, size=knot_positions.shape)
-    knot_values = np.clip(knot_values, 0, length - 1)  # Ensuring knots don't go out of sequence bounds
-    spline = CubicSpline(knot_positions, knot_values, bc_type='clamped')
-    warped_indices = spline(original_indices)
-
-    if X.ndim > 1 and X.shape[1] > 1:  # Check if X is multi-dimensional and has multiple bands
-        warped_X = torch.zeros_like(X)
-        for i in range(X.shape[1]):  # Iterate over each band
-            warped_X[:, i] = torch.from_numpy(
-                np.interp(warped_indices, original_indices, X[:, i].numpy())
-            )
-        return warped_X
-    else:
-        return torch.from_numpy(np.interp(warped_indices, original_indices, X.numpy()))
+    gain = 1.0 + torch.randn(X.size(1)) * sigma
+    return X * gain.unsqueeze(0)
 
 
-def year_shifting(doy, time_range, shift_range=16, thermal=None):
+def year_shifting(doy, time_range, shift_range=16, thermal=None, shift_sigma=None):
     """
     Shifts the day of year (DOY) randomly within a specified range for each year.
 
@@ -114,8 +67,16 @@ def year_shifting(doy, time_range, shift_range=16, thermal=None):
     min_doy_per_year = unique_years * 365 + 1
     max_doy_per_year = (unique_years + 1) * 365
 
-    # Generate random shifts within the specified range for each year
-    shifts = torch.randint(-shift_range, shift_range + 1, size=(len(unique_years),), dtype=torch.int32)
+    # Random shift per year. shift_sigma=None keeps the legacy uniform draw;
+    # a value draws from N(0, sigma) clamped to +-shift_range, which puts most
+    # mass on small offsets - sites differ by a few days far more often than by
+    # two weeks.
+    if shift_sigma is None:
+        shifts = torch.randint(-shift_range, shift_range + 1,
+                               size=(len(unique_years),), dtype=torch.int32)
+    else:
+        shifts = (torch.randn(len(unique_years)) * shift_sigma).round() \
+            .clamp(-shift_range, shift_range).to(torch.int32)
 
     # Apply shifts to each year and clamp within the min and max DOY for each year
     shifted_doy = torch.zeros_like(doy)
@@ -131,58 +92,33 @@ def year_shifting(doy, time_range, shift_range=16, thermal=None):
         shifted_doy[year_mask] = shifted_doy_year
 
         if thermal is not None:
-            # Randomly choose +400 or -400 as maximum adjustment
-            sign = torch.randint(0, 2, (1,)).item() * 2 - 1  # Results in -1 or +1
-            max_adjustment = sign * 200
+            # Couple the thermal shift to the day shift: shifting an observation by
+            # +16 days must also mean "16 days more accumulated heat". The local cGDD
+            # rate is taken from the sample's own series (median of dcGDD/ddoy within
+            # this year), so it adapts to season and site instead of being a constant.
+            th_year = thermal[year_mask]
+            doy_year = doy[year_mask]
+            th_ref = th_year[:, 0] if th_year.dim() == 2 else th_year
+            if th_ref.numel() >= 2:
+                d_th = th_ref[1:] - th_ref[:-1]
+                d_doy = (doy_year[1:] - doy_year[:-1]).float().clamp(min=1.0)
+                rate = torch.median(d_th / d_doy).clamp(min=0.0)
+            else:
+                rate = torch.zeros(())
+            adjustment = float(shift) * rate
+            adjusted_thermal[year_mask] += adjustment   # broadcasts over C if present
 
-            # Compute the proportion of the year passed after shifting
-            length_of_year = max_doy_year - min_doy_year + 1  # Typically 365 days
-            proportion_of_year = (shifted_doy_year - min_doy_year).float() / length_of_year
-            # Compute the adjustment
-            adjustment = proportion_of_year * max_adjustment
-            # Add the adjustment to the existing thermal values
-            adjusted_thermal[year_mask] += adjustment
-
-            # Since adjustments are designed to not overshoot zero, negative values are unlikely
-            # But to be safe, set any small negative values to a small positive number close to zero
-            adjusted_thermal[adjusted_thermal < 0] = adjusted_thermal[adjusted_thermal < 0].abs() * 1e+2
-            # Convert adjusted thermal values to integers
+            adjusted_thermal.clamp_(min=0)
 
     # Clamp again to ensure overall min and max DOY are respected
     shifted_doy = torch.clamp(shifted_doy, min_doy, max_doy)
     shifted_doy = shifted_doy - doy_start
     if thermal is not None:
-        adjusted_thermal = adjusted_thermal.round().long()
+        adjusted_thermal = adjusted_thermal.round()
         return shifted_doy, adjusted_thermal
     else:
         return shifted_doy
 
-
-
-def day_shifting(doy, time_range, shift_range=16):
-    """
-    Shifts the day of year (DOY) randomly within a specified range, skipping indices specified by a mask.
-
-    Args:
-    doy : torch.Tensor
-        Tensor containing the day of the year for each observation.
-    shift_range : int
-        Maximum range of days for shifting, both positive and negative.
-    skip_mask : torch.Tensor (boolean mask), optional
-        Indices to skip when applying shifts.
-
-    Returns:
-    torch.Tensor
-        Adjusted DOY values that stay within the original boundaries and maintain the same tensor length.
-    """
-    doy = convert_start_date_to_doy(doy, time_range)
-    min_doy = torch.min(doy)
-    max_doy = torch.max(doy)
-    shifts = torch.randint(-shift_range, shift_range + 1, size=doy.shape, dtype=torch.int32)
-
-    shifted_doy = torch.clamp(doy + shifts, min_doy, max_doy)
-
-    return shifted_doy
 
 def plot(X, X_aug, doy, doy_aug, thermal, thermal_aug, method, band):
     # Modified to handle plotting of DOY adjustments
@@ -207,46 +143,7 @@ def plot(X, X_aug, doy, doy_aug, thermal, thermal_aug, method, band):
         plt.grid(True)
         plt.show()
 
-    time.sleep(1000)  # Note: Consider removing or decreasing this sleep time in production
-
-def zero_out_data(X, doy, thermal = None, percentage=5):
-    """
-    Sets a random percentage of X values and the corresponding doy values to zero.
-
-    Args:
-    X : torch.Tensor
-        Multi-band time series data.
-    doy : torch.Tensor
-        Tensor containing the day of the year for each observation.
-    percentage : int, optional
-        Percentage of values to zero out.
-
-    Returns:
-    torch.Tensor, torch.Tensor, torch.Tensor
-        Zeroed-out data, day of year values, and a mask of zeroed indices.
-    """
-    total_count = X.size(0)
-    zero_count = int(total_count * (percentage / 100.0))
-
-    # Random indices to be zeroed out
-    zero_indices = torch.randperm(total_count)[:zero_count]
-
-    X_zeroed = X.clone()
-    doy_zeroed = doy.clone()
-    if thermal is not None:
-        thermal_zeroed = thermal.clone()
-    else:
-        thermal_zeroed = None
-
-    # Set selected indices to zero
-    X_zeroed[zero_indices, :] = 0
-    doy_zeroed[zero_indices] = 0
-
-    if thermal_zeroed is not None:
-        thermal_zeroed[zero_indices] = 0
-        return X_zeroed, doy_zeroed, thermal_zeroed
-    else:
-        return X_zeroed, doy_zeroed
+    #time.sleep(1000)  # Note: Consider removing or decreasing this sleep time in production
 
 
 def remove_data_entries(X, doy, thermal=None, percentage=5):
@@ -286,111 +183,70 @@ def remove_data_entries(X, doy, thermal=None, percentage=5):
     else:
         return X_shortened, doy_shortened
 
-def apply_augmentation(X, doy, thermal, p, plotting, time_range):
+def apply_augmentation(X, doy, thermal, p, plotting, time_range,
+                       gain_sigma=0.03, shift_sigma_days=7.0, drop_sigma=0.10,
+                       drop_observations=True, shift_max_days=16, drop_max_frac=0.5):
+    """Apply all three perturbations, with strengths drawn from distributions
+    centred on zero.
+
+    Rationale for "always, but usually weakly" instead of "pick k of n":
+      * strength becomes a parameter per perturbation instead of a side effect of
+        the combinatorics - adding a fourth one later does not silently weaken the
+        others (with `pick 2 of 3` every rate drops from 50% to 37.5%)
+      * real perturbations are continuous: calibration offsets, phenological lag
+        between sites and cloud gaps are distributed around zero, not binary
+      * a single number can be reported: "gain N(0, 0.03)" rather than "50% of
+        samples received a fixed 3% gain"
+
+    p scales all three strengths, so p=0 disables augmentation entirely and p=1 is
+    full strength. Order is gain -> shift -> drop, so the shift applies to every
+    observation before some are removed.
+
+    drop_observations=False keeps every timestep. Use it for the consistency views:
+    those are already thinned by the disjoint split, and dropping twice would leave
+    ~35 % of the original observations.
     """
-    Applies augmentation based on a random choice among:
-    1. A single augmentation,
-    2. Any two of them combined randomly but with controlled sequence,
-    3. All three applied with controlled sequence.
+    X_aug = X.clone()
+    doy_aug = doy.clone()
+    thermal_aug = thermal.clone() if thermal is not None else None
+    parts = []
 
-    Args:
-    X : torch.Tensor
-        Multi-band time series data.
-    doy : torch.Tensor
-        Tensor containing the day of the year for each observation.
-    p : float
-        Probability of applying an augmentation.
-    plotting : int or None
-        Band to plot if plotting is enabled.
+    if p <= 0:
+        if plotting is not None:
+            plot(X, X_aug, doy, doy_aug, thermal, thermal_aug, "none", band=plotting)
+        return X_aug, doy_aug, thermal_aug
 
-    Returns:
-    tuple of (torch.Tensor, torch.Tensor)
-        Augmented data and possibly adjusted DOY.
-    """
-    doy_aug = doy.clone()  # Start with a clone to not alter the original DOY
-    X_aug = X.clone()  # Start with a clone to not alter the original X
-    if thermal is not None:
-        thermal_aug = thermal.clone()
-    else:
-        thermal_aug = None
+    # --- radiometry: per-band gain -------------------------------------------
+    sigma = gain_sigma * p
+    if sigma > 0:
+        X_aug = apply_band_gain(X_aug, sigma=sigma)
+        parts.append(f"gain s={sigma:.3f}")
 
-    if torch.rand(1).item() < p:
-        # Choose augmentation pattern with equal probability
-        #augmentation_patterns = ['single', 'double', 'triple']
-        augmentation_patterns = ['single', 'double']
-        #augmentation_patterns = ['single']
-        selected_pattern = np.random.choice(augmentation_patterns)
-
-        if selected_pattern == 'single':
-            # Apply one of the augmentations chosen randomly
-            #aug_type = np.random.choice(['scaling', 'day shifting', 'zero out'])
-            aug_type = np.random.choice(['zero out', 'day shifting'])
-            #aug_type = np.random.choice(['zero out'])
-            if aug_type == 'scaling':
-                X_aug = apply_scaling(X_aug, doy_aug, time_range, sigma=0.1)
-                method = 'scaling'
-            elif aug_type == 'day shifting':
-                if thermal_aug is None:
-                    doy_aug = year_shifting(doy_aug, time_range, shift_range=16)
-                else:
-                    doy_aug, thermal_aug = year_shifting(doy_aug, time_range, shift_range=16, thermal=thermal_aug)
-                method = 'day shifting'
-            else:
-                percentage_to_zero = np.random.randint(5, 80)
-                if thermal_aug is None:
-                    #X_aug, doy_aug = zero_out_data(X_aug, doy_aug, percentage=percentage_to_zero)
-                    X_aug, doy_aug = remove_data_entries(X_aug, doy_aug, percentage=percentage_to_zero)
-                else:
-                    #X_aug, doy_aug, thermal_aug = zero_out_data(X_aug, doy_aug, thermal_aug, percentage=percentage_to_zero)
-                    X_aug, doy_aug, thermal_aug = remove_data_entries(X_aug, doy_aug, thermal_aug,percentage=percentage_to_zero)
-                method = f'zero out {percentage_to_zero}%'
-
-        elif selected_pattern == 'double':
-            # Randomly select two augmentations and sort to ensure zero out happens last
-            #aug_types = np.random.choice(['scaling', 'day shifting', 'zero out'], size=2, replace=False)
-            aug_types = np.random.choice(['day shifting', 'zero out'], size=2, replace=False)
-            aug_types = sorted(aug_types, key=lambda x: x == 'zero out')  # This ensures zero out is applied last
-            methods = []
-            for aug in aug_types:
-                if aug == 'scaling':
-                    X_aug = apply_scaling(X_aug, doy_aug, time_range, sigma=0.1)
-                    methods.append('scaling')
-                elif aug == 'day shifting':
-                    if thermal_aug is None:
-                        doy_aug = year_shifting(doy_aug, time_range, shift_range=16)
-                    else:
-                        doy_aug, thermal_aug = year_shifting(doy_aug, time_range, shift_range=16, thermal=thermal_aug)
-                    methods.append('day shifting')
-                else:
-                    percentage_to_zero = np.random.randint(5, 80)
-                    if thermal_aug is None:
-                        #X_aug, doy_aug = zero_out_data(X_aug, doy_aug, percentage=percentage_to_zero)
-                        X_aug, doy_aug = remove_data_entries(X_aug, doy_aug, percentage=percentage_to_zero)
-                    else:
-                        #X_aug, doy_aug, thermal_aug = zero_out_data(X_aug, doy_aug, thermal_aug, percentage=percentage_to_zero)
-                        X_aug, doy_aug, thermal_aug = remove_data_entries(X_aug, doy_aug, thermal_aug, percentage=percentage_to_zero)
-                    methods.append(f'zero out {percentage_to_zero}%')
-            method = ' & '.join(methods)
-
+    # --- phenology: shift the observation dates -------------------------------
+    sigma_days = shift_sigma_days * p
+    if sigma_days > 0:
+        if thermal_aug is None:
+            doy_aug = year_shifting(doy_aug, time_range, shift_range=shift_max_days,
+                                    shift_sigma=sigma_days)
         else:
-            # Apply all three augmentations, ensuring zero out happens first
-            percentage_to_zero = np.random.randint(5, 80)
-            X_aug = apply_scaling(X_aug, doy_aug, time_range, sigma=0.1)
-            if thermal_aug is None:
-                doy_aug = year_shifting(doy_aug, time_range, shift_range=16)
-            else:
-                doy_aug, thermal_aug = year_shifting(doy_aug, time_range, shift_range=16, thermal=thermal_aug)
-            if thermal_aug is None:
-                #X_aug, doy_aug = zero_out_data(X_aug, doy_aug, percentage=percentage_to_zero)
-                X_aug, doy_aug = remove_data_entries(X_aug, doy_aug, percentage=percentage_to_zero)
-            else:
-                X_aug, doy_aug, thermal_aug = remove_data_entries(X_aug, doy_aug, thermal_aug, percentage=percentage_to_zero)
-            method = 'scaling & day shifting & zero out'
+            doy_aug, thermal_aug = year_shifting(doy_aug, time_range,
+                                                 shift_range=shift_max_days,
+                                                 thermal=thermal_aug,
+                                                 shift_sigma=sigma_days)
+        parts.append(f"shift s={sigma_days:.1f}d")
 
-    else:
-        method = 'none'  # No augmentation applied
+    # --- availability: drop observations -------------------------------------
+    if drop_observations and drop_sigma * p > 0:
+        frac = float(torch.randn(1).abs() * drop_sigma * p)
+        frac = min(frac, drop_max_frac)
+        if thermal_aug is None:
+            X_aug, doy_aug = remove_data_entries(X_aug, doy_aug, percentage=frac * 100)
+        else:
+            X_aug, doy_aug, thermal_aug = remove_data_entries(
+                X_aug, doy_aug, thermal_aug, percentage=frac * 100)
+        parts.append(f"drop {frac:.0%}")
 
     if plotting is not None:
-        plot(X, X_aug, doy, doy_aug, thermal, thermal_aug, method, band=plotting)
+        plot(X, X_aug, doy, doy_aug, thermal, thermal_aug, " & ".join(parts), band=plotting)
 
     return X_aug, doy_aug, thermal_aug
