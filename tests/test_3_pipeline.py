@@ -79,6 +79,10 @@ def test_train_predict_chain(tmp_path):
         d_inner=4 * D, n_layers=2, n_head=4, d_k=D // 4, d_v=D // 4, dropout=0.0,
         nclasses=hl.total_bins, response="regression_hlgauss", pooling="attention",
         doy_start=152, pe_mode="calendar", pe_combine="concat")
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"   # trainer moves batches there
+    model = model.to(device)
+
     opt = ScheduledOptim(torch.optim.Adam(model.parameters(), betas=(0.9, 0.98), eps=1e-9, lr=0),
                          D, 50, peak_lr=1e-3)
     store = tmp_path / "store"
@@ -101,6 +105,7 @@ def test_train_predict_chain(tmp_path):
     reloaded = load_model(str(store / "final_model.pth"), args)
     assert args["pe_mode"] == "calendar" and args["pooling"] == "attention" and args["doy_start"] == 152
     x, y, doy, th, std, mask, _ = next(iter(valid_dl))
+    x, mask = x.to(device), mask.to(device)
     model.eval()
     with torch.no_grad():
         assert torch.allclose(model(x.transpose(1, 2), doy, th, mask)[0],
