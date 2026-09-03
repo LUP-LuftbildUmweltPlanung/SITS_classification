@@ -11,7 +11,7 @@ import pandas as pd
 
 class HWMonitor(Thread):
     def __init__(self,delay,out_file_name,disks):
-        Thread.__init__(self)
+        Thread.__init__(self, daemon=True)  # never keep a crashed process alive
         self.running = True
         self.delay = delay
         self.out_file_name = out_file_name
@@ -23,6 +23,11 @@ class HWMonitor(Thread):
         self.disks = disks
         self.disk_usage = self.get_disk_usage()
         self.net_usage = self.get_net_usage()
+        # freeze the device sets at init: interfaces and disks that appear later
+        # (docker veth, snap loop devices, ...) would otherwise change the column
+        # count mid-run - KeyError in the diff or ragged rows in the csv
+        self.disk_keys = list(self.disk_usage.keys())
+        self.net_keys = list(self.net_usage.keys())
 
         self.average = False
         self.all_data = []
@@ -30,6 +35,18 @@ class HWMonitor(Thread):
 
     def run(self):
         while self.running:
+            try:
+                self._sample()
+            except Exception as e:
+                # monitoring must never kill itself or the run - note it and go on,
+                # but only once per distinct error (no print spam at delay=0.1)
+                msg = f"{type(e).__name__}: {e}"
+                if msg != getattr(self, "_last_err", None):
+                    self._last_err = msg
+                    print(f"hw_monitor: sample failed ({msg})")
+            time.sleep(self.delay)
+
+    def _sample(self):
             #GPUtil.showUtilization()
             cpu = psutil.cpu_percent(interval=None, percpu=True)
             mem = psutil.virtual_memory()
@@ -95,14 +112,15 @@ class HWMonitor(Thread):
             if self.average:
                 self.all_data.append(data)
 
+            if not self.running:
+                return          # stop() already closed the file
             self.writer.writerow(data)
             self.outf.flush()
-            time.sleep(self.delay)
 
 
     def stop(self):
         self.running = False
-        time.sleep(2)
+        self.join(timeout=2 * self.delay + 5)   # wait for the loop, don't race it
         self.outf.close()
 
 
@@ -111,7 +129,7 @@ class HWMonitor(Thread):
         disk = psutil.disk_io_counters(perdisk=True, nowrap=True) or {}
         # None / empty -> monitor every disk the OS reports; names that do not
         # exist on this machine are skipped instead of crashing training/prediction
-        wanted = self.disks or list(disk.keys())
+        wanted = self.disks or getattr(self, "disk_keys", None) or list(disk.keys())
         for d in wanted:
             if d not in disk:
                 continue
@@ -127,8 +145,9 @@ class HWMonitor(Thread):
     def get_net_usage(self):
         usage = {}
         net = psutil.net_io_counters(pernic=True, nowrap=True)
-        for d in net:
-            if d == 'lo':
+        wanted = getattr(self, "net_keys", None) or [d for d in net if d != 'lo']
+        for d in wanted:
+            if d not in net:
                 continue
             usage[d] = {"bytes_sent": net[d].bytes_sent,
                         "bytes_recv":net[d].bytes_recv,
@@ -141,12 +160,12 @@ class HWMonitor(Thread):
     def get_diff_disk_usage(self,usage):
 
         diff = {}
-        for d in usage:
+        for d in self.disk_usage:
             diff[d] = {}
-            for key in usage[d]:
-                diff[d][key+'/s'] = (usage[d][key] - self.disk_usage[d][key])/self.delay
-
-        self.disk_usage = usage
+            for key in self.disk_usage[d]:
+                new = usage.get(d, self.disk_usage[d])
+                diff[d][key+'/s'] = (new[key] - self.disk_usage[d][key])/self.delay
+        self.disk_usage = {d: usage.get(d, self.disk_usage[d]) for d in self.disk_usage}
 
         return diff
 
@@ -154,12 +173,12 @@ class HWMonitor(Thread):
     def get_diff_net_usage(self,usage):
 
         diff = {}
-        for d in usage:
+        for d in self.net_usage:
             diff[d] = {}
-            for key in usage[d]:
-                diff[d][key+'/s'] = (usage[d][key] - self.net_usage[d][key])/self.delay
-
-        self.net_usage = usage
+            for key in self.net_usage[d]:
+                new = usage.get(d, self.net_usage[d])
+                diff[d][key+'/s'] = (new[key] - self.net_usage[d][key])/self.delay
+        self.net_usage = {d: usage.get(d, self.net_usage[d]) for d in self.net_usage}
 
         return diff
 
@@ -172,8 +191,12 @@ class HWMonitor(Thread):
 
     def get_averages(self):
 
-        df = pd.DataFrame(self.all_data,columns=self.header)
-        df.drop(columns=['elapsed time (s)'],inplace=True)
+        rows = [r for r in self.all_data if len(r) == len(self.header)]
+        if not rows:
+            self.all_data.clear()
+            return {}
+        df = pd.DataFrame(rows, columns=self.header)
+        df.drop(columns=['datetime', 'elapsed time (s)'], inplace=True)
         df_des = df.describe(percentiles=[0.1,0.9])
         lst_des = df_des.to_dict()
 
@@ -247,5 +270,3 @@ if __name__ == '__main__':
     #gpu_monitor.stop()
     #time.sleep(10)
     #b.stop()
-
-

@@ -709,7 +709,7 @@ def _predict_window(model, tiles, args_predict, window):
                 dist_std = None
                 if args_predict["response"] != "classification" and hl is not None:
                     dist_std = hl.spread(out).unsqueeze(1)
-                    out = hl.expectation(out).unsqueeze(1)
+                    out = hl.median(out).unsqueeze(1)
                 predictions_non_zero = out
 
                 # Handle normalization response factor
@@ -936,7 +936,7 @@ def predict_csv(model, args_predict):
                     hl = args_predict["hl_gauss"]
                     hl.to(prediction.device)
                     spread = hl.spread(prediction).item()
-                    prediction = hl.expectation(prediction).item()
+                    prediction = hl.median(prediction).item()
                 else:
                     prediction = prediction.squeeze().item()
 
