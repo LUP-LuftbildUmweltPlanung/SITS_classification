@@ -12,16 +12,16 @@ from pytorch.train import train_init
 
 #FORCE
 preprocess_params = {
-    "project_name": "test2", #Project Name that will be the name of output folder in temp & result subfolder
+    "project_name": "green_indicators", #Project Name that will be the name of output folder in temp & result subfolder
     "process_folder": "/drive_mount/HL_loss_dev/FINAL_TEST/process", # Folder where Data and Results will be processed (will be created if not existing)
     #"aois": glob.glob(f"/rvt_mount/3DTests/data/deadwood/final_training/*.shp"),## reference points shape as single file or file list ## should have YYYY in name
-    "aois": glob.glob(f"/drive_mount/HL_loss_dev/FINAL_TEST/SITS_classification/tests/raw_data/*p_*.shp"),
+    "aois": glob.glob(f"/drive_mount/HL_loss_dev/FINAL_TEST/process/temp/AOIs/*.shp"),
 
     "years": None,  ###Oberservation Year (last year of the timeseries, e. g. [2025]), that should be defined for every Point Shapefile - if "None" Years will be extracted from aoi FileName YYYY
     "time_range": ["3", "06-01"],  # [time_range in years, start and end MM-DD for timeseries]
     #"column_name": "cover_pct", #column name for response variable in points
-    "column_name": "cc",  # column name for response variable in points
-    "column_name_hlstd": "cc_std", # std for response -> regression_hlgauss, if response is not matching this variable will be ignored
+    "column_name": "ugsc",  # column name for response variable in points
+    "column_name_hlstd": "std_ugsc", # std for response -> regression_hlgauss, if response is not matching this variable will be ignored
 
     "Interpolation" : False, ## Classification based on not interpolated Data just possible with Transformer
     "INT_DAY" : 10, ## interpolation time steps
@@ -54,7 +54,7 @@ preprocess_params = {
 
 
 args_train = {
-    'epochs': 100,  # number of training epochs
+    'epochs': 130,  # number of training epochs
     'model': "transformer",  # "tempcnn","rnn","msresnet","transformer", "rf"
     'response': "regression_hlgauss",  # "classification" -> softmax, "regression_hlgauss", "regression" -> raw output, "regression_relu" -> 0 to infinity output, "regression_sigmoid" -> 0 to 1 output
     'final_training': False,  # all data is used for training. use for final inference model
@@ -68,8 +68,8 @@ args_train = {
     'tune': False,  # Hyperparameter Tune? True: new folder next to the model will be created named optuna. You can easily visualize statistics with optuna-dashboard /path/to/optuna/config
     'study_name': "test", # Name for Hyperparameter Trial
     'seed': 42,  # seed for batching and weight initialization
-    'use_mlflow': False,
-    'mlflow_experiment': preprocess_params["project_name"], # mlflow experiment name, if not existing new one will be created
+    'use_mlflow': True,
+    'mlflow_experiment': "ugsc_experiment", # mlflow experiment name, if not existing new one will be created
     'mlflow_run_name': "None", # mlflow run name, if not defined, run name will be created with model name and timestamp
 }
 

@@ -94,6 +94,20 @@ class HLGauss:
         p = torch.softmax(logits, dim=1)
         return (p * self.centers.unsqueeze(0)).sum(dim=1).clamp(self.v_min, self.v_max)
 
+    def median(self, logits):
+        """50%-Quantil der Bin-Verteilung, linear im Bin interpoliert.
+        Robust gegen Restmasse im Schwanz - im Gegensatz zu expectation()."""
+        p = torch.softmax(logits, dim=1)
+        cdf = p.cumsum(dim=1)
+        half = torch.full_like(cdf[:, :1], 0.5)
+        idx = torch.searchsorted(cdf, half).squeeze(1).clamp(max=self.total_bins - 1)
+        cdf_shift = F.pad(cdf, (1, 0))[:, :-1]
+        cdf_lo = cdf_shift.gather(1, idx.unsqueeze(1)).squeeze(1)
+        p_bin = p.gather(1, idx.unsqueeze(1)).squeeze(1).clamp_min(1e-12)
+        frac = ((0.5 - cdf_lo) / p_bin).clamp(0.0, 1.0)
+        med = self.edges[idx] + frac * self.width
+        return med.clamp(self.v_min, self.v_max)
+
     def spread(self, logits):
         """Verteilungsbreite als Unsicherheitsmass (Gleichung 5)."""
         p = torch.softmax(logits, dim=1)
