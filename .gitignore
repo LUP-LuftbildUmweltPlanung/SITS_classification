@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# IDE
+.idea/
+.vscode/
+
+# MLflow / Modelle / Optuna
+mlruns/
+.../
+*.pth
+optuna/
+
+# lokale Config mit echten Werten (falls jemand keine Env-Vars will)
+mlflow_config.local.py
