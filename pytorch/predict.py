@@ -10,6 +10,7 @@ from pytorch.utils.hw_monitor import HWMonitor, squeeze_hw_info
 from pytorch.utils.Dataset import add_cumulative_channel
 from force.force_class_utils_inference import force_class, force_class_pre
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import time
 import os
 import torch
@@ -57,14 +58,16 @@ MODEL_CONFIG_KEYS = {
     "n_pad",
     "v_min",
     "v_max",
+    "decoder",
 }
 
 # minimum number of complete observations a pixel needs to be predicted. Fewer is not a
 # time series; training drops such samples (singlets), inference writes nodata instead
 MIN_OBS = 5
-# rows of a tile read and predicted at once. Memory per block is
-# bands x T x ROW_BLOCK x width x 2 bytes (int16), ~4 GB for 500 rows of a 3-year tile.
-# Can be overridden per run with args_predict["row_block"]. 
+# rows of a tile read and predicted at once. Per block: bands x T x ROW_BLOCK x width x 2 bytes
+# (int16) twice (raw + pixel-major copy), and two blocks are in flight because the next
+# block is read while the current one predicts. ~32 GB peak for 500 rows of a 3-year tile.
+# Do not raise this above 500 on a 116 GB machine.
 ROW_BLOCK = 500
 
 def apply_clipping(pred, args_predict):
@@ -117,12 +120,13 @@ def build_hl_gauss(args):
         n_pad=args["n_pad"],
         v_min=args.get("v_min", 0.0),
         v_max=args.get("v_max", 1.0),
+        decoder=args.get("decoder", "median"),
     )
     if args.get("nclasses") not in (None, hl.total_bins):
         raise ValueError(
             f"Checkpoint hat nclasses={args['nclasses']}, Bin-Geometrie ergibt {hl.total_bins}. "
             "Bin-Parameter passen nicht zum Modell.")
-    print(f"HL-Gauss inference: {hl.total_bins} bins over [{hl.v_min}, {hl.v_max}]")
+    print(f"HL-Gauss inference: {hl.total_bins} bins over [{hl.v_min}, {hl.v_max}], decoder={hl.decoder}")
     return hl
 
 def predict(args_predict):
@@ -164,6 +168,7 @@ def predict(args_predict):
     args_predict.update(hyp)
     args_predict.update(run_keys)
     sanitize_response_normalization(args_predict)
+    args_predict.setdefault("profile", False)
 
     ###LOADING MODEL
     args_predict['store'] = os.path.dirname(args_predict['model_path'])
@@ -245,8 +250,11 @@ def predict(args_predict):
 
                 last_iteration = (idx == len(X_TILES) - 1)
 
-                if not os.path.exists(args_predict['folder_path']):
+                t0 = time.time()
+                tss_present = glob.glob(f"{args_predict['folder_path']}/*{args_predict['feature_order'][0]}_*.tif")
+                if not tss_present:
                     force_class(preprocess_params, aoi, DATE_RANGE, X_TILE, Y_TILE)
+                t_force = time.time() - t0
 
                 if not os.path.exists(args_predict['folder_path']):
                     continue
@@ -263,8 +271,12 @@ def predict(args_predict):
                     hwmon_p.start_averaging()
 
                 tile = args_predict['folder_path']
+                t0 = time.time()
                 prediction = predict_singlegrid(model, tile, args_predict)
+                t_pred = time.time() - t0
                 reshape_and_save(prediction, tile, args_predict)
+                if args_predict["profile"]:
+                    print(f"[{tile_name}] FORCE {t_force/60:.1f} min | predict {t_pred/60:.1f} min")
                 os.rename(f"{args_predict['folder_path']}/predicted.tif",f"{args_predict['folder_path']}/predicted1.tif")
                 if args_predict['model_path2'] is not None:
                     prediction = predict_singlegrid(model2, tile, args_predict2)
@@ -287,7 +299,7 @@ def predict(args_predict):
                     squeezed = squeeze_hw_info(avgs)
                     mean_data = {key: round(value, 1) for key, value in squeezed.items() if "mean" in key}
                     hwmon_p.stop()
-                    print(f"##################\nMean Values Hardware Monitoring (Last Tile):\n{mean_data}\n##################")
+                    #print(f"##################\nMean Values Hardware Monitoring (Last Tile):\n{mean_data}\n##################")
 
             files = glob.glob(f"{temp_folder}/{args_predict['project_name']}/FORCE/{basename}/tiles_tss/X*/predicted1.tif")
             output_filename = f"{proc_folder}/{args_predict['project_name']}/{os.path.basename(aoi.replace('.shp','.tif'))}"
@@ -602,78 +614,98 @@ def predict_singlegrid(model, tiles, args_predict):
         raise FileNotFoundError(f"no *{order[0]}_*.tif in {tiles}")
     with rasterio.open(first[0]) as src:
         height, width = src.height, src.width
-
+    windows = [rasterio.windows.Window(col_off=0, row_off=r0, width=width, height=min(row_block, height - r0))
+               for r0 in range(0, height, row_block)]
     predictions = []
-    for r0 in range(0, height, row_block):
-        nrows = min(row_block, height - r0)
-        window = rasterio.windows.Window(col_off=0, row_off=r0, width=width, height=nrows)
-        predictions.append(_predict_window(model, tiles, args_predict, window))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(_read_window, tiles, args_predict, windows[0])
+        for k in range(len(windows)):
+            data, doy_single, data_thermal, valid = pending.result()
+            if k + 1 < len(windows):
+                pending = pool.submit(_read_window, tiles, args_predict, windows[k + 1])   # next block reads while this one predicts
+            predictions.append(_predict_window(model, args_predict, data, doy_single, data_thermal, valid))
     return torch.cat(predictions, dim=0)
 
 
-def _predict_window(model, tiles, args_predict, window):
+def _read_window(tiles, args_predict, window):
+    """Read one row block and lay it out pixel-major. Runs in a background thread
+    while the GPU works on the previous block - rasterio and numpy release the GIL."""
     order = args_predict["feature_order"]
-    normalizing_factor = args_predict["norm_factor_features"]
-    chunksize = args_predict["chunksize"]
     year = int(args_predict['time_range'][0])
     month = int(args_predict['time_range'][1].split('-')[0])
     day = int(args_predict['time_range'][1].split('-')[1])
     thermal_dataset = args_predict["thermal_time_prediction"]
+    t0 = time.time()
     data, doy_single, thermal, valid = read_tif_files(
         tiles, order, year, month, day, thermal_dataset, window=window)
 
     num_bands, seq_len, height, width = data.shape
     XY = height * width
-
-    # [T, H, W] -> [XY, T]
-    valid = np.transpose(valid.reshape(seq_len, XY), (1, 0))
-
+    valid = np.ascontiguousarray(np.transpose(valid.reshape(seq_len, XY), (1, 0)))         # [XY, T]
+    data_thermal = None
     if thermal_dataset is not None:
-        # thermal dataset is already [T, H, W]; no np.stack is needed
-        data_thermal = thermal.reshape(seq_len, XY)
-        data_thermal = np.transpose(data_thermal, (1, 0))  # -> [XY, T]
+        data_thermal = np.ascontiguousarray(np.transpose(thermal.reshape(seq_len, XY), (1, 0)))  # [XY, T]
+    data = np.ascontiguousarray(np.transpose(data.reshape(num_bands, seq_len, XY), (2, 0, 1)))    # [XY, bands, T]
+    if args_predict.get("profile"):
+        print(f"  window rows {window.row_off}-{window.row_off + window.height}: read {time.time() - t0:.0f} s")
+    return data, doy_single, data_thermal, valid
 
-    # [num_bands, T, H, W] -> [num_bands, T, XY]
-    data = data.reshape(num_bands, seq_len, XY)
-    # -> [XY, num_bands, T]
-    data = np.transpose(data, (2, 0, 1))
+
+def _predict_window(model, args_predict, data, doy_single, data_thermal, valid):
+    normalizing_factor = args_predict["norm_factor_features"]
+    chunksize = args_predict["chunksize"]
+    thermal_dataset = args_predict["thermal_time_prediction"]
 
     # Move model to the appropriate device
     device = next(model.parameters()).device
+
+    # process pixels in order of decreasing valid-observation count, so that each
+    # chunk holds similar sequence lengths and the truncation to max(valid) bites
+    n_valid = valid.sum(1)
+    order = np.argsort(-n_valid, kind="stable")
 
     # every pixel of a tile shares the same acquisition dates: build the row once on
     # the device instead of np.tile-ing (chunksize x T) int64 per chunk and shipping it
     doy_row = torch.as_tensor(np.asarray(doy_single), dtype=torch.long, device=device)
 
-    predictions = []
 
-    with torch.no_grad():
+    if args_predict["response"] == "classification" and args_predict["probability"] is True:
+        cls = len(args_predict["classes_lst"])
+        dtype_out = torch.float32
+        fill_value = -9999
+    elif args_predict["response"] == "classification" and args_predict["probability"] == "top_3":
+        cls = 6
+        dtype_out = torch.uint8
+        fill_value = 255
+    elif args_predict["response"] == "classification" and args_predict["probability"] is False:
+        cls = 1
+        dtype_out = torch.uint8
+        fill_value = 255
+    else:  # regression
+        cls = 1
+        if args_predict.get("hlg_output_std") and args_predict.get("hl_gauss") is not None:
+            cls += 1
+        dtype_out = torch.float32
+        fill_value = -9999
+
+    # filled in pixel order via `order`, so the result is row-major again
+    result = torch.full((data.shape[0], cls), fill_value, dtype=dtype_out)
+
+    profile = bool(args_predict.get("profile"))
+    if profile:
+        print(f"  T={valid.shape[1]}, valid/pixel mean {n_valid.mean():.0f}, max {n_valid.max()}, "
+              f"chunk maxima {[int(n_valid[order[i:i+chunksize]].max()) for i in range(0, len(order), chunksize)][:6]}")
+    t_host = t_gpu = t_back = 0.0
+    with torch.inference_mode():
         for i in tqdm(range(0, data.shape[0], chunksize), desc=f"Predicting FORCE Tile with Chunksize {chunksize}", position=0, leave=False):
-            batch = data[i:i + chunksize]                  # int16 view, no copy
-            batch_valid = valid[i:i + chunksize]           # [chunk, T] bool
+            ts = time.time()
+            idx = order[i:i + chunksize]
+            batch = data[idx]                              # int16, sorted by length
+            batch_valid = valid[idx]                       # [chunk, T] bool
             batch_valid = batch_valid & np.any(batch != 0, axis=1)
             if thermal_dataset is not None:
-                batch_thermal = data_thermal[i:i + chunksize]
+                batch_thermal = data_thermal[idx]
             non_zero_mask = batch_valid.sum(axis=1) >= MIN_OBS
-
-            if args_predict["response"] == "classification" and args_predict["probability"] is True:
-                cls = len(args_predict["classes_lst"])
-                dtype_out = torch.float32
-                fill_value = -9999
-            elif args_predict["response"] == "classification" and args_predict["probability"] == "top_3":
-                cls = 6
-                dtype_out = torch.uint8
-                fill_value = 255
-            elif args_predict["response"] == "classification" and args_predict["probability"] is False:
-                cls = 1
-                dtype_out = torch.uint8
-                fill_value = 255
-            else:  # regression
-                cls = 1
-                if args_predict.get("hlg_output_std") and args_predict.get("hl_gauss") is not None:
-                    cls += 1
-                dtype_out = torch.float32
-                fill_value = -9999
 
             if not np.any(non_zero_mask):
                 batch_predictions = torch.full((batch.shape[0], cls), fill_value, dtype=dtype_out, device=device)
@@ -699,17 +731,29 @@ def _predict_window(model, tiles, args_predict, window):
                 else:
                     thermal_tensor = None
                     batch_tensor, doy_tensor, _, valid_mask = end_padding(batch_tensor, doy_tensor, valid=valid_tensor)
+                if profile:
+                    if device.type == "cuda": 
+                        torch.cuda.synchronize(); t_host += time.time() - ts
+                # drop trailing padding: end_padding moved the valid observations to
+                # the front, PE and mask depend on values, not positions
+                L = int(valid_mask.sum(1).max())
+                batch_tensor = batch_tensor[:, :, :L]
+                doy_tensor = doy_tensor[:, :L]
+                valid_mask = valid_mask[:, :L]
+                if thermal_tensor is not None:
+                    thermal_tensor = thermal_tensor[:, :L]
 
                 hl = args_predict.get("hl_gauss")
                 if hl is not None:
                     hl.to(device)
-
-                out = model(batch_tensor, doy_tensor, thermal_tensor, valid_mask)
+                ts = time.time()
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    out = model(batch_tensor, doy_tensor, thermal_tensor, valid_mask)
                 out = out[0].float()
                 dist_std = None
                 if args_predict["response"] != "classification" and hl is not None:
                     dist_std = hl.spread(out).unsqueeze(1)
-                    out = hl.median(out).unsqueeze(1)
+                    out = hl.decode(out).unsqueeze(1)
                 predictions_non_zero = out
 
                 # Handle normalization response factor
@@ -759,10 +803,15 @@ def _predict_window(model, tiles, args_predict, window):
 
                 batch_predictions = torch.full((batch.shape[0], *predictions_non_zero.shape[1:]), fill_value, dtype=predictions_non_zero.dtype, device=device)
                 batch_predictions[non_zero_mask] = predictions_non_zero
-
-            predictions.append(batch_predictions.cpu())  # Move predictions back to CPU if needed
-
-    return torch.cat(predictions, dim=0)
+                if profile:
+                    if device.type == "cuda": 
+                        torch.cuda.synchronize(); t_gpu += time.time() - ts
+            ts = time.time()
+            result[torch.from_numpy(idx)] = batch_predictions.cpu().to(result.dtype)
+            t_back += time.time() - ts
+    if profile:
+        print(f"  host {t_host:.0f} s | gpu {t_gpu:.0f} s | back {t_back:.0f} s")
+    return result
 
 
 def reshape_and_save(predictions, tiles, args_predict):
@@ -888,7 +937,7 @@ def predict_csv(model, args_predict):
         # every timestep in the CSV is a real observation
         valid_mask = torch.ones(1, doy.size(1), dtype=torch.bool, device=device)
 
-        with torch.no_grad():
+        with torch.inference_mode():
             prediction = model(data, doy, thermal_data, valid_mask)[0]
             # classification
             if args_predict["response"] == "classification":
@@ -936,7 +985,7 @@ def predict_csv(model, args_predict):
                     hl = args_predict["hl_gauss"]
                     hl.to(prediction.device)
                     spread = hl.spread(prediction).item()
-                    prediction = hl.median(prediction).item()
+                    prediction = hl.decode(prediction).item()
                 else:
                     prediction = prediction.squeeze().item()
 

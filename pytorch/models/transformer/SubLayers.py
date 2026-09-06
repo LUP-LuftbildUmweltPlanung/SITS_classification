@@ -42,19 +42,28 @@ class MultiHeadAttention(nn.Module):
 
         residual = q
 
-        q = self.w_qs(q).view(sz_b, len_q, n_head, d_k)
-        k = self.w_ks(k).view(sz_b, len_k, n_head, d_k)
-        v = self.w_vs(v).view(sz_b, len_v, n_head, d_v)
+        q = self.w_qs(q).view(sz_b, len_q, n_head, d_k).transpose(1, 2)  # b x n x lq x dk
+        k = self.w_ks(k).view(sz_b, len_k, n_head, d_k).transpose(1, 2)  # b x n x lk x dk
+        v = self.w_vs(v).view(sz_b, len_v, n_head, d_v).transpose(1, 2)  # b x n x lv x dv
 
-        q = q.permute(2, 0, 1, 3).contiguous().view(-1, len_q, d_k) # (n*b) x lq x dk
-        k = k.permute(2, 0, 1, 3).contiguous().view(-1, len_k, d_k) # (n*b) x lk x dk
-        v = v.permute(2, 0, 1, 3).contiguous().view(-1, len_v, d_v) # (n*b) x lv x dv
+        # incoming mask: b x lq x lk, True = padding (do NOT attend).
+        # scaled_dot_product_attention wants True = attend, broadcast over heads.
+        attn_mask = None if mask is None else (~mask.bool()).unsqueeze(1)
+        if getattr(self, "keep_attn", False):
+            # explicit path: materialises b x n x lq x lk so the weights can be inspected
+            attn = (q @ k.transpose(-2, -1)) / self.attention.temperature
+            if attn_mask is not None:
+                attn = attn.masked_fill(~attn_mask, float("-inf"))
+            attn = self.attention.dropout(attn.softmax(-1))
+            output = attn @ v
+        else:
+            # fused kernel, no attention matrix in memory
+            attn = None
+            output = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask,
+                dropout_p=self.attention.dropout.p if self.training else 0.0)
 
-        mask = mask.repeat(n_head, 1, 1) # (n*b) x .. x ..
-        output, attn = self.attention(q, k, v, mask=mask)
-
-        output = output.view(n_head, sz_b, len_q, d_v)
-        output = output.permute(1, 2, 0, 3).contiguous().view(sz_b, len_q, -1) # b x lq x (n*dv)
+        output = output.transpose(1, 2).contiguous().view(sz_b, len_q, -1)  # b x lq x (n*dv)
 
         output = self.dropout(self.fc(output))
         output = self.layer_norm(output + residual)

@@ -22,7 +22,7 @@ from pytorch.models.multi_scale_resnet import MSResNet
 from pytorch.models.TempCNN import TempCNN
 from pytorch.models.rnn import RNN
 from pytorch.utils.Dataset import Dataset
-from pytorch.utils.trainer import Trainer, get_underlying_dataset
+from pytorch.utils.trainer import Trainer, get_underlying_dataset, resolve_base_indices
 from torch.utils.data.sampler import RandomSampler, SequentialSampler
 from pytorch.utils.logger import Logger
 from pytorch.utils.mlflow_logger import MLflowLogger
@@ -335,6 +335,7 @@ def train(trial,args_train):
     traindataloader = torch.utils.data.DataLoader(
         dataset=train_dataset, sampler=RandomSampler(train_dataset),
         batch_size=args_train['batchsize'], num_workers=args_train['workers'],
+        pin_memory=torch.cuda.is_available(), persistent_workers=args_train['workers'] > 0,
         collate_fn=lambda batch: collate_fn(batch, p, plotting, time_range,
                                             include_thermal, include_std,
                                             cons_w > 0, cons_pert, cons_sigma))
@@ -344,6 +345,7 @@ def train(trial,args_train):
     else:
         validdataloader = torch.utils.data.DataLoader(dataset=valid_dataset, sampler=SequentialSampler(valid_dataset),
                                                       batch_size=args_train['batchsize'], num_workers=args_train['workers'],
+                                                      pin_memory=torch.cuda.is_available(), persistent_workers=args_train['workers'] > 0,
                                                       collate_fn=lambda batch: collate_fn_notransform(batch, include_thermal, include_std, p=0,plotting=None))
 
     print(f"Training Sample Size: {len(traindataloader.dataset)}")
@@ -502,12 +504,19 @@ def train(trial,args_train):
             v_min=args_train.get('v_min', 0.0),
             v_max=args_train.get('v_max', 1.0),
             sigma_min=args_train['sigma_min'],
-            zero_weight=args_train.get('zero_weight', 1.0),
-            max_weight=args_train.get('max_weight', 1.0),
+            weighting=args_train.get('weighting', 'default'),
+            decoder=args_train.get('decoder', 'median'),
         )
+        # stratum weights from the actual training labels (Subset-aware)
+        train_idx = resolve_base_indices(traindataloader.dataset)
+        y_ref = base_dataset.y if train_idx is None else base_dataset.y[np.asarray(train_idx)]
+        hl_gauss.set_reference(y_ref)
         print(f"HL-Gauss loss: {hl_gauss.total_bins} bins over "
               f"[{hl_gauss.v_min}, {hl_gauss.v_max}], "
-              f"sigma_min={args_train['sigma_min']}, zero_weight={args_train['zero_weight']}, max_weight={args_train['max_weight']}")
+              f"sigma_min={args_train['sigma_min']}, weighting={hl_gauss.weighting}, "
+              f"decoder={hl_gauss.decoder}"
+              + (f", stratum weights={hl_gauss.ref_weights.cpu().numpy().round(3).tolist()}"
+                 if hl_gauss.ref_weights is not None else ""))
     config = dict(
         epochs=args_train['epochs'],
         learning_rate=args_train['learning_rate'],

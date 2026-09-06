@@ -68,7 +68,8 @@ def test_train_predict_chain(tmp_path):
                           collate_fn=lambda b: collate_fn(b, 0, None, "06-01", False, True))
     valid_dl = DataLoader(sets["val"], batch_size=64, sampler=SequentialSampler(sets["val"]),
                           collate_fn=lambda b: collate_fn_notransform(b, False, True, p=0, plotting=None))
-    hl = HLGauss(n_bins=50, n_pad=10, sigma_min=0.02, zero_weight=2.2, max_weight=2.8)
+    hl = HLGauss(n_bins=50, n_pad=10, sigma_min=0.02, weighting="extremes", decoder="median")
+    hl.set_reference(sets["train"].y)
     cfg = {"model": "transformer", "response": "regression_hlgauss", "nclasses": hl.total_bins,
            "input_dims": sets["train"].ndims, "seqlength": int(sets["train"].sequencelength),
            "hidden_dims": D, "dropout": 0.0, "n_layers": 2, "n_heads": 4, "pooling": "attention",
@@ -96,7 +97,7 @@ def test_train_predict_chain(tmp_path):
                       checkpoint_metadata={"model_config": get_model_config(cfg)})
     log = trainer.fit().get_data()
     valid = log[log["mode"] == "valid"].sort_values("epoch")
-    assert len(valid) == EPOCHS and np.isfinite(valid["rmse"]).all()
+    assert len(valid) == EPOCHS and np.isfinite(valid["rmse"].astype(float)).all()
     assert np.isfinite(log.loc[log["mode"] == "train", "loss_kl"]).all()
 
     # ---- checkpoint reloads through the production path -----------------------------

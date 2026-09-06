@@ -13,7 +13,7 @@ def _transformer_static():
         "model": "transformer",
         "pooling": "attention",             # "max" | "mean" | "attention". How the time axis collapses to one vector.
         "warmup": 600,                      # steps until the learning rate peaks, then decay with step^-0.5; the peak is set by learning_rate
-        "selection_metric": "rmse",         # validation metric picks best_model.pth
+        "selection_metric": "rmse_w",         # validation metric picks best_model.pth
                                             # regression: "rmse" | "rmse_w" | "r2" | "r2_w"
                                             # classification: "mean_f1" | "accuracy"
         "partition": 100,                   # Percentage of the training set actually used
@@ -34,8 +34,14 @@ def _transformer_static():
         "sigma_min": 0.02,                  # std below this is raised to it, ~ one bin width, as the literature suggests
         "v_min": 0.0,                       # Target range. Everything else (clipping thresholds, bin geometry) is
         "v_max": 1.0,                       # expressed relative to this span
-        "zero_weight": 2.2,                 # Sample weights at the two edges of the range, 1.0 in between
-        "max_weight": 2.8,
+        "weighting": "extremes",            # Loss sample weights, derived once from the training labels:
+                                            #   "default"  none - loss weighted like the unweighted RMSE used for selection
+                                            #   "inverse"  1/sqrt(bin count) over coarse bins - continuous, long-tailed targets (height)
+                                            #   "extremes" strata {0}, {1}, (0,1) each carry 1/3 of the loss - targets with
+                                            #              point masses at both bounds (cover). Aborts if a stratum is < 1 %
+        "decoder": "median",                # bin distribution -> scalar: "median" | "mean" | "mode". Used for the training/
+                                            # validation metrics (model selection) AND inference, stored in the checkpoint.
+                                            # The consistency loss always uses the mean (only fully differentiable decoder).
         # --- Consistency Loss Implementation ---
         "consistency_weight": 0,
                                             # Multiplier on the consistency term: two disjoint views of the same

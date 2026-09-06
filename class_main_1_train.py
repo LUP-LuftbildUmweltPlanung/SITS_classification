@@ -68,11 +68,11 @@ args_train = {
     'tune': False,  # Hyperparameter Tune? True: new folder next to the model will be created named optuna. You can easily visualize statistics with optuna-dashboard /path/to/optuna/config
     'study_name': "test", # Name for Hyperparameter Trial
     'seed': 42,  # seed for batching and weight initialization
-    'use_mlflow': True,
+    'use_mlflow': False,
     'mlflow_experiment': "ugsc_experiment", # mlflow experiment name, if not existing new one will be created
     'mlflow_run_name': "None", # mlflow run name, if not defined, run name will be created with model name and timestamp
 }
 
 if __name__ == '__main__':
-    force_sample(preprocess_params) # splits for single domain then goes to next
+    #force_sample(preprocess_params) # splits for single domain then goes to next
     train_init(args_train, preprocess_params)

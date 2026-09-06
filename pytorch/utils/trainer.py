@@ -125,6 +125,8 @@ class Trainer():
         """Forward pass returning the scalar prediction (for the consistency loss)."""
         logits, _, _, _ = self.model.forward(inputs.transpose(1, 2), doy, thermal, mask)
         if self.response == "regression_hlgauss":
+            # deliberately NOT hl_gauss.decode(): the consistency term needs a gradient
+            # through the decoder, and the mean is the only fully differentiable one
             return self.hl_gauss.expectation(logits)
         if self.response == "classification":
             # compare predicted distributions, not raw logits: logits are shift-invariant
@@ -447,7 +449,7 @@ class Trainer():
                 # Calculate the MSE and R2 for this iteration
                 targets = targets.detach().cpu().numpy()
                 if self.response == "regression_hlgauss":
-                    responses = self.hl_gauss.expectation(logprobabilities).detach().cpu().numpy()
+                    responses = self.hl_gauss.decode(logprobabilities).detach().cpu().numpy()
                 else:
                     responses = logprobabilities.squeeze(1).detach().cpu().numpy()
 
@@ -542,7 +544,7 @@ class Trainer():
                     # Calculate the MSE and R2 for this iteration
                     targets_vali = targets.detach().cpu().numpy()
                     if self.response == "regression_hlgauss":
-                        responses_vali = self.hl_gauss.expectation(logprobabilities).detach().cpu().numpy()
+                        responses_vali = self.hl_gauss.decode(logprobabilities).detach().cpu().numpy()
                     else:
                         responses_vali = logprobabilities.squeeze(1).detach().cpu().numpy()
 
