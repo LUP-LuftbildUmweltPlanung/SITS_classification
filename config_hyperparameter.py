@@ -24,6 +24,10 @@ def _transformer_static():
                                             # 'thermal_hybrid' abs = day of window, cyc = cumulative GDD
         "pe_combine": "concat",             # 'add' (legacy) | 'concat' gives each time axis d_model/2 dims and keeps them separable
         "use_class_weights": "train",       # None | 'train' | 'valid'; classification only
+        "class_weight_mode": "sqrt",        # classification only: 'inverse' (1/count, legacy) | 'sqrt' (1/sqrt(count), softened -
+                                            # rare classes stay visible without single noisy samples dominating the gradient)
+        "label_smoothing": 0.1,             # classification only. 0 = plain NLL. Caps the loss a single (possibly mislabeled)
+                                            # sample can produce - cheap noise robustness
         "augmentation": 1,                  # 0 = off, Scales all three augmentations jointly: band gain N(0, 0.03*p),
                                             # day shift N(0, 7*p days), observation drop |N(0, 0.10*p)
         "valid_every_n_epochs": 2,          # skip validation epochs to save time

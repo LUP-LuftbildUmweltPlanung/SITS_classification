@@ -31,10 +31,12 @@ from rasterio.mask import mask
 from pytorch.utils.legacy_compat import install_legacy_pickle_compat
 from pytorch.utils.hl_gauss import HLGauss
 from force import SCREEN_QAI, FORCE_IMAGE
+import logging
+log = logging.getLogger("sits.predict")
 
 def sanitize_response_normalization(args):
     if args.get("response") in ("classification", "regression_hlgauss") and args.get("norm_factor_response") is not None:
-        print(f"Ignoring norm_factor_response for {args['response']} predictions.")
+        log.info(f"Ignoring norm_factor_response for {args['response']} predictions.")
         args["norm_factor_response"] = None
     return args
 
@@ -126,8 +128,24 @@ def build_hl_gauss(args):
         raise ValueError(
             f"Checkpoint hat nclasses={args['nclasses']}, Bin-Geometrie ergibt {hl.total_bins}. "
             "Bin-Parameter passen nicht zum Modell.")
-    print(f"HL-Gauss inference: {hl.total_bins} bins over [{hl.v_min}, {hl.v_max}], decoder={hl.decoder}")
+    log.info(f"HL-Gauss inference: {hl.total_bins} bins over [{hl.v_min}, {hl.v_max}], decoder={hl.decoder}")
     return hl
+
+def warn_thermal_coverage(thermal_path, aois):
+    """Log once, before FORCE runs, if the GDD raster does not contain the AOI.
+    Pixels outside the raster are written as nodata - see load_and_resample_thermal_data."""
+    try:
+        with rasterio.open(thermal_path) as src:
+            rb = src.bounds
+        for aoi in aois:
+            b = gpd.read_file(aoi).to_crs(3035).total_bounds
+            if not (rb.left <= b[0] and rb.bottom <= b[1] and rb.right >= b[2] and rb.top >= b[3]):
+                log.warning(f"thermal raster {tuple(round(v) for v in rb)} does not cover "
+                            f"{os.path.basename(aoi)} {tuple(round(v) for v in b)} - pixels outside "
+                            f"the raster will be nodata")
+    except Exception as exc:                      # a failed check must not stop the run
+        log.warning(f"thermal coverage check skipped ({exc})")
+
 
 def predict(args_predict):
 
@@ -158,6 +176,16 @@ def predict(args_predict):
     temp_folder = preprocess_params['process_folder'] + "/temp"
     project_name = preprocess_params["project_name"]
     proc_folder = args_predict['process_folder'] + "/results"
+    os.makedirs(f"{temp_folder}/{project_name}", exist_ok=True)
+    if not log.handlers:                       # idempotent bei mehrfachem Aufruf
+        fh = logging.FileHandler(f"{temp_folder}/{project_name}/predict.log")
+        fh.setFormatter(logging.Formatter("%(asctime)s  %(message)s", "%d.%m %H:%M:%S"))
+        log.addHandler(fh)
+        ch = logging.StreamHandler()           # Warnungen zusätzlich auf die Konsole
+        ch.setLevel(logging.WARNING)
+        log.addHandler(ch)
+        log.setLevel(logging.INFO)
+    log.info(f"run start: project={args_predict['project_name']}, aois={len(preprocess_params['aois'])}")
     hyp = load_hyperparametersplus(os.path.dirname(args_predict["model_path"]))
     run_keys = {k: args_predict[k] for k in
                 ("project_name", "process_folder", "force_dir", "aois", "years",
@@ -182,9 +210,11 @@ def predict(args_predict):
             f"checkpoint was trained with pe_mode='{pe_mode}' but no thermal raster given")
     if pe_mode == "calendar" and args_predict["thermal_time_prediction"] is not None:
         print("WARNING: pe_mode='calendar' - thermal raster given but unused")
-    print(f"\nApplying Transformer Model with pe_mode='{pe_mode}', "
-          f"pe_combine='{args_predict.get('pe_combine', 'add')}'")
+    log.info(f"Applying Transformer Model with pe_mode='{pe_mode}', "
+             f"pe_combine='{args_predict.get('pe_combine', 'add')}'")
     args_predict['hl_gauss'] = build_hl_gauss(args_predict)
+    if args_predict["thermal_time_prediction"] is not None:
+        warn_thermal_coverage(args_predict["thermal_time_prediction"], preprocess_params["aois"])
     model2 = None
 
     if args_predict['model_path2'] is not None:
@@ -238,7 +268,7 @@ def predict(args_predict):
     startzeit = time.time()
     if not args_predict['reference_folder']:
         for aoi,DATE_RANGE in zip(preprocess_params["aois"], preprocess_params["date_ranges"]):
-            print(f"INFERENCE FOR {aoi} WITHIN TIME RANGE {DATE_RANGE}")
+            log.info(f"INFERENCE FOR {aoi} WITHIN TIME RANGE {DATE_RANGE}")
 
             X_TILES, Y_TILES, aoi = force_class_pre(preprocess_params, aoi)
 
@@ -254,6 +284,9 @@ def predict(args_predict):
                 tss_present = glob.glob(f"{args_predict['folder_path']}/*{args_predict['feature_order'][0]}_*.tif")
                 if not tss_present:
                     force_class(preprocess_params, aoi, DATE_RANGE, X_TILE, Y_TILE)
+                    if not glob.glob(f"{args_predict['folder_path']}/*{args_predict['feature_order'][0]}_*.tif"):
+                        log.warning(f"[{tile_name}] FORCE produced no TSS output - skipped")
+                        continue
                 t_force = time.time() - t0
 
                 if not os.path.exists(args_predict['folder_path']):
@@ -275,8 +308,7 @@ def predict(args_predict):
                 prediction = predict_singlegrid(model, tile, args_predict)
                 t_pred = time.time() - t0
                 reshape_and_save(prediction, tile, args_predict)
-                if args_predict["profile"]:
-                    print(f"[{tile_name}] FORCE {t_force/60:.1f} min | predict {t_pred/60:.1f} min")
+                log.info(f"[{tile_name}] FORCE {t_force/60:.1f} min | predict {t_pred/60:.1f} min")
                 os.rename(f"{args_predict['folder_path']}/predicted.tif",f"{args_predict['folder_path']}/predicted1.tif")
                 if args_predict['model_path2'] is not None:
                     prediction = predict_singlegrid(model2, tile, args_predict2)
@@ -317,7 +349,7 @@ def predict(args_predict):
     else:
         predict_csv(model,args_predict)
     endzeit = time.time()
-    print("Processing beendet nach "+str((endzeit-startzeit)/60)+" Minuten")
+    log.info(f"Processing beendet nach {(endzeit - startzeit) / 60:.1f} Minuten")
 
 
 def end_padding(batch_tensor, doy_tensor, thermal_tensor=None, valid=None):
@@ -414,7 +446,7 @@ def load_model(model_path,args):
     merge_model_config(args, saved_state.get("model_config"))
     args.setdefault("pooling", "max")
     cfg = saved_state.get("model_config") or {}
-    print(f"Loaded model_config: {cfg}")
+    log.info(f"Loaded model_config: {cfg}")
     if "doy_start" in cfg and args.get("time_range"):
         try:
             derived = datetime.datetime.strptime(str(args["time_range"][1]), "%m-%d").timetuple().tm_yday
@@ -429,9 +461,7 @@ def load_model(model_path,args):
         args['nclasses'] = saved_state.get("nclasses", args.get("nclasses"))
     args['seqlength'] = saved_state.get("sequencelength", args.get('seqlength'))
     args['input_dims'] = saved_state.get("ndims", args.get("input_dims"))
-    #print(f"Sequence Length: {args['seqlength']}")
-    print(f"Input Dims: {args['input_dims']}")
-    print(f"Prediction Classes: {args['nclasses']}")
+    log.info(f"Input Dims: {args['input_dims']}, Prediction Classes: {args['nclasses']}")
     model = getModel(args)
 
     model.load_state_dict(model_state_dict)
@@ -503,16 +533,16 @@ def load_and_resample_thermal_data(thermal_file_path, bands_data_extent, bands_d
             dst_nodata=nodata_value   # Set the destination nodata value to the same, or None if no nodata
         )
 
+        # pixels with a missing thermal value at ANY date are not predicted (nodata in
+        # the output) - the same rule as training, which drops such samples. Typical for
+        # tiles that cross the border of the GDD raster.
+        thermal_valid = np.ones((resampled_height, resampled_width), dtype=bool)
         if nodata_value is not None:
-            bad = int(np.sum(resampled_thermal_data == nodata_value))
-            if bad:
-                raise ValueError(
-                    f"{bad} thermal nodata cells inside the tile extent. Training drops "
-                    f"samples with missing thermal values; at inference they would enter "
-                    f"the positional encoding as garbage. Extend the GDD raster.")
+            thermal_valid = ~np.any(resampled_thermal_data == nodata_value, axis=0)
+            if (~thermal_valid).any():
+                resampled_thermal_data[:, ~thermal_valid] = 0     # keep the tensor finite
 
-    return resampled_thermal_data, rasterio.transform.from_bounds(*bands_data_extent, resampled_width,
-                                                                  resampled_height)
+    return resampled_thermal_data, thermal_valid
 
 
 def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None, window=None):
@@ -572,7 +602,7 @@ def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None, w
     _, first_idx, counts = np.unique(date_only, return_index=True, return_counts=True)
 
     if counts.max() > 1:
-        print("Duplicate timestamps detected … reducing to distinct daily values …")
+        log.info("Duplicate timestamps detected - reducing to distinct daily values")
         keep = np.sort(first_idx)
         date_only = date_only[keep]
         bands_data = bands_data[:, keep, :, :]   # entlang T-Achse filtern (jetzt Achse 1)
@@ -593,10 +623,11 @@ def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None, w
 
     thermal_grid = None
     if thermal_dataset is not None:
-        resampled_thermal_data, resampled_transform = load_and_resample_thermal_data(
+        resampled_thermal_data, thermal_valid = load_and_resample_thermal_data(
             thermal_dataset, bands_data_extent, bands_data_res, doa_dates
         )
         thermal_grid = resampled_thermal_data.astype(np.float32, copy=False)
+        valid &= thermal_valid[None, :, :]        # no GDD -> no valid observation at all
 
     return bands_data, doy, thermal_grid, valid
 
@@ -647,7 +678,12 @@ def _read_window(tiles, args_predict, window):
         data_thermal = np.ascontiguousarray(np.transpose(thermal.reshape(seq_len, XY), (1, 0)))  # [XY, T]
     data = np.ascontiguousarray(np.transpose(data.reshape(num_bands, seq_len, XY), (2, 0, 1)))    # [XY, bands, T]
     if args_predict.get("profile"):
-        print(f"  window rows {window.row_off}-{window.row_off + window.height}: read {time.time() - t0:.0f} s")
+        log.info(f"  window rows {window.row_off}-{window.row_off + window.height}: read {time.time() - t0:.0f} s")
+    if thermal_dataset is not None:
+        n_dead = int((~valid.any(1)).sum())
+        if n_dead:
+            log.info(f"  window rows {window.row_off}-{window.row_off + window.height}: "
+                     f"{n_dead} px without any valid obs (clouds or GDD)")
     return data, doy_single, data_thermal, valid
 
 
@@ -693,8 +729,8 @@ def _predict_window(model, args_predict, data, doy_single, data_thermal, valid):
 
     profile = bool(args_predict.get("profile"))
     if profile:
-        print(f"  T={valid.shape[1]}, valid/pixel mean {n_valid.mean():.0f}, max {n_valid.max()}, "
-              f"chunk maxima {[int(n_valid[order[i:i+chunksize]].max()) for i in range(0, len(order), chunksize)][:6]}")
+        log.info(f"  T={valid.shape[1]}, valid/pixel mean {n_valid.mean():.0f}, max {n_valid.max()}, "
+                 f"chunk maxima {[int(n_valid[order[i:i+chunksize]].max()) for i in range(0, len(order), chunksize)][:6]}")
     t_host = t_gpu = t_back = 0.0
     with torch.inference_mode():
         for i in tqdm(range(0, data.shape[0], chunksize), desc=f"Predicting FORCE Tile with Chunksize {chunksize}", position=0, leave=False):
@@ -810,7 +846,7 @@ def _predict_window(model, args_predict, data, doy_single, data_thermal, valid):
             result[torch.from_numpy(idx)] = batch_predictions.cpu().to(result.dtype)
             t_back += time.time() - ts
     if profile:
-        print(f"  host {t_host:.0f} s | gpu {t_gpu:.0f} s | back {t_back:.0f} s")
+        log.info(f"  host {t_host:.0f} s | gpu {t_gpu:.0f} s | back {t_back:.0f} s")
     return result
 
 

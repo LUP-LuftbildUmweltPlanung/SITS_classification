@@ -53,9 +53,13 @@ class Trainer():
                  checkpoint_metadata = None,
                  selection_metric=None,
                  consistency_weight=0.0,
+                 label_smoothing=0.0,
+                 class_weight_mode="inverse",
                  **kwargs):
 
         self.consistency_weight = float(consistency_weight)
+        self.label_smoothing = float(label_smoothing)
+        self.class_weight_mode = class_weight_mode
         self.norm_factor_response = norm_factor_response
         self.response = response
         self.use_class_weights = use_class_weights
@@ -146,7 +150,10 @@ class Trainer():
         # classes without samples assigned 0
         weights = np.zeros(self.nclasses)
         present = class_counts > 0
-        weights[present] = 1.0 / class_counts[present]
+        if self.class_weight_mode == "sqrt":
+            weights[present] = 1.0 / np.sqrt(class_counts[present])   # softened: rare classes stay visible
+        else:                                                          # without single samples dominating
+            weights[present] = 1.0 / class_counts[present]
 
         # normalize over valid classes
         weights[present] = weights[present] / weights[present].sum() * present.sum()
@@ -158,6 +165,22 @@ class Trainer():
             weights_tensor = weights_tensor.cuda()
 
         return weights_tensor
+
+    def _classification_loss(self, logprobabilities, targets, weighted):
+        """NLL with label smoothing on log-probs (the model already applies log_softmax,
+        so F.cross_entropy(label_smoothing=...) would softmax twice). Matches
+        F.cross_entropy(logits, y, weight=w, label_smoothing=eps) to float precision."""
+        w = self.class_weights if weighted else None
+        eps = self.label_smoothing
+        if eps == 0.0:
+            return F.nll_loss(logprobabilities, targets, weight=w)
+        nll = -logprobabilities.gather(1, targets.unsqueeze(1)).squeeze(1)     # -log p[y]
+        if w is None:
+            smooth = -logprobabilities.mean(dim=1)                             # -1/K sum_j log p[j]
+            return ((1.0 - eps) * nll + eps * smooth).mean()
+        smooth = -(logprobabilities * w).mean(dim=1)                           # per-class weighted
+        per_sample = (1.0 - eps) * w[targets] * nll + eps * smooth
+        return per_sample.sum() / w[targets].sum().clamp_min(1e-12)
 
     def _get_monitored_metric_name(self):
         allowed = (("mean_f1", "accuracy") if self.response == "classification"
@@ -374,10 +397,8 @@ class Trainer():
 
             kl = None
             if self.response == "classification":
-                if self.use_class_weights in ["train", "valid"]:
-                    loss = F.nll_loss(logprobabilities, targets, weight=self.class_weights)
-                else:
-                    loss = F.nll_loss(logprobabilities, targets)
+                loss = self._classification_loss(
+                    logprobabilities, targets, weighted=self.use_class_weights in ["train", "valid"])
             elif self.response == "regression_hlgauss":
                 if torch.cuda.is_available():
                     std = std.cuda()
@@ -511,10 +532,8 @@ class Trainer():
 
                 kl = None
                 if self.response == "classification":
-                    if self.use_class_weights == "valid":
-                        loss = F.nll_loss(logprobabilities, targets, weight=self.class_weights)
-                    else:
-                        loss = F.nll_loss(logprobabilities, targets)
+                    loss = self._classification_loss(
+                        logprobabilities, targets, weighted=self.use_class_weights == "valid")
                 elif self.response == "regression_hlgauss":
                     if torch.cuda.is_available():
                         std = std.cuda()

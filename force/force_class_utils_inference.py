@@ -167,7 +167,8 @@ def force_class(preprocess_params, aoi, DATE_RANGE, X_TILE_RANGE, Y_TILE_RANGE):
         f'sudo docker run --rm -v {local_dir} -v {force_dir} -u "$(id -u):$(id -g)" '
         f'{FORCE_IMAGE} force-parameter {tsa_param} TSA'
     )
-    subprocess.run(['bash', '-lc', param_cmd], check=True)
+    subprocess.run(['bash', '-lc', param_cmd], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # Define replacements
     replacements = {
         # INPUT/OUTPUT DIRECTORIES

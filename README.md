@@ -12,6 +12,7 @@ conda create --name SITSclass python==3.9
 conda activate SITSclass
 cd /path/to/repository/SITS_classification
 pip install -r requirements.txt
+sudo apt install xterm
 ```
 
 Requirements:

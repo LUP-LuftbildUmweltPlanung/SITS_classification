@@ -7,20 +7,21 @@ FORCE_IMAGE = "davidfrantz/force:3.10.04"
 import subprocess
 
 def run_force(cmd, hold=False):
-    """Run one FORCE docker command.
+    """Run one FORCE docker command in an xterm window (needs a display).
 
-    hold=True: xterm window that stays open (needs a display), docker gets -it,
-    FORCE prints live.
-    hold=False: container runs detached, no output stream is attached. FORCE's
-    stdout goes only to the docker log and is discarded after the run; on a
-    non-zero exit the last lines are raised with the error. This avoids the
-    back-pressure of a slow output consumer (IDE console, pipe) stalling FORCE.
+    hold=True:  window stays open after FORCE finishes.
+    hold=False: window closes when FORCE finishes.
+
+    xterm always exits 0, so a FORCE failure is NOT raised here - the pipeline
+    notices later, when the expected TSS files are missing.
     """
     #print(f"[FORCE] {cmd}")
     if hold:
-        subprocess.run(['xterm', '-hold', '-e', cmd.replace('docker run', 'docker run -it', 1)])
-        return
-    subprocess.run(['xterm', '-e', cmd.replace('docker run', 'docker run -it', 1)])
+        subprocess.run(['xterm', '-fa', 'Monospace', '-fs', '10', '-hold', '-e',
+                        cmd.replace('docker run', 'docker run -it', 1)])
+        return 
+    subprocess.run(['xterm', '-fa', 'Monospace', '-fs', '10', '-e',
+                    cmd.replace('docker run', 'docker run -it', 1)])
     # detached = cmd.replace('docker run --rm', 'docker run -d', 1)
     # cid = subprocess.check_output(['bash', '-lc', detached]).decode().strip()
     # try:

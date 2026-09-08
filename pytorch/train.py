@@ -269,7 +269,10 @@ def train(trial,args_train):
         new_args = hyperparameter_config(args_train['model'])
         args_train.update(new_args)
         sanitize_response_normalization(args_train)
-
+    if args_train['response'] == 'classification' and args_train.get('selection_metric') not in ('mean_f1', 'accuracy'):
+        print(f"selection_metric={args_train.get('selection_metric')!r} is a regression metric - using 'mean_f1'")
+        args_train['selection_metric'] = 'mean_f1'
+        
     time.sleep(1)
     hwmon_i.stop_averaging()
     avgs = hwmon_i.get_averages()
@@ -528,6 +531,8 @@ def train(trial,args_train):
         response=args_train['response'],
         norm_factor_response=args_train['norm_factor_response'],
         use_class_weights=args_train['use_class_weights'],
+        label_smoothing=args_train.get('label_smoothing', 0.0),
+        class_weight_mode=args_train.get('class_weight_mode', 'inverse'),
         selection_metric=args_train.get('selection_metric'),
         consistency_weight=cons_w,
         hl_gauss=hl_gauss,
