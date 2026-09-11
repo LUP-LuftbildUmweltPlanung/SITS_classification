@@ -279,6 +279,12 @@ def predict(args_predict):
 
 
                 last_iteration = (idx == len(X_TILES) - 1)
+                done = [f"{args_predict['folder_path']}/predicted1.tif"]
+                if args_predict['model_path2'] is not None:
+                    done.append(f"{args_predict['folder_path']}/predicted2.tif")
+                if all(os.path.exists(f) for f in done):
+                    log.info(f"[{tile_name}] already predicted - skipped")
+                    continue
 
                 t0 = time.time()
                 tss_present = glob.glob(f"{args_predict['folder_path']}/*{args_predict['feature_order'][0]}_*.tif")
@@ -512,11 +518,14 @@ def load_and_resample_thermal_data(thermal_file_path, bands_data_extent, bands_d
         min_x, min_y, max_x, max_y = bands_data_extent
         geometry = [box(min_x, min_y, max_x, max_y)]  # Create a polygon from the bounding box
 
-        thermal_data, thermal_transform = mask(thermal_dataset, geometry, crop=True, indexes=matched_bands, all_touched=True, nodata=nodata_value)
-
-        # Define the new shape for the resampled data based on the bands_data resolution
-        resampled_height = int((bands_data_extent[3] - bands_data_extent[1]) / bands_data_res)
-        resampled_width = int((bands_data_extent[2] - bands_data_extent[0]) / bands_data_res)
+        resampled_height = int(round((bands_data_extent[3] - bands_data_extent[1]) / bands_data_res))
+        resampled_width = int(round((bands_data_extent[2] - bands_data_extent[0]) / bands_data_res))
+        try:
+            thermal_data, thermal_transform = mask(thermal_dataset, geometry, crop=True, indexes=matched_bands, all_touched=True, nodata=nodata_value)
+        except ValueError:
+            # window lies entirely outside the GDD raster: every pixel becomes nodata
+            return (np.zeros((len(matched_bands), resampled_height, resampled_width), dtype=np.float32),
+                    np.zeros((resampled_height, resampled_width), dtype=bool))
 
         # Create an empty array to hold the resampled thermal data
         resampled_thermal_data = np.empty((len(matched_bands), resampled_height, resampled_width), dtype=np.float32)
@@ -617,12 +626,16 @@ def read_tif_files(folder_path, order, year, month, day, thermal_dataset=None, w
 
     # Compute spatial extent
     num_bands_out, T, height, width = bands_data.shape
-    min_x, min_y = rasterio.transform.xy(bands_data_transform, height, 0)
-    max_x, max_y = rasterio.transform.xy(bands_data_transform, 0, width)
-    bands_data_extent = (min_x, min_y, max_x, max_y)
+    # pixel EDGES, not centres (transform.xy returns centres and would shift the
+    # extent by half a pixel, mapping boundary pixels to the neighbouring GDD cell)
+    bands_data_extent = tuple(rasterio.transform.array_bounds(height, width, bands_data_transform))
 
     thermal_grid = None
-    if thermal_dataset is not None:
+    if thermal_dataset is not None and not valid.any():
+        # FORCE wrote no valid pixel in this window (outside the AOI mask) - nothing to
+        # predict, so do not touch the thermal raster, which may not even cover it
+        thermal_grid = np.zeros((T, height, width), dtype=np.float32)
+    elif thermal_dataset is not None:
         resampled_thermal_data, thermal_valid = load_and_resample_thermal_data(
             thermal_dataset, bands_data_extent, bands_data_res, doa_dates
         )
