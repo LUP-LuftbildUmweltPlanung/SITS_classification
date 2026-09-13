@@ -120,9 +120,11 @@ class Dataset(torch.utils.data.Dataset):
         return {"feature_hash": digest, "n_features": len(feature_cols)}
 
     def _cache_signature(self):
+        # pe_mode is NOT part of the signature: the cache holds the raw thermal band,
+        # the cumulative channel is derived in __getitem__
         sig = {"use_thermal": self.use_thermal, "use_std": self.use_std,
-               "response": self.response, "pe_mode": self.pe_mode,
-               "schema_version": 4}
+               "response": self.response, "schema_version": 5,
+               "thermal_source": os.path.basename(str(self.thermal)) if self.use_thermal else None}
         feat = self._feature_signature()
         if feat is not None:
             sig.update(feat)
@@ -174,6 +176,30 @@ class Dataset(torch.utils.data.Dataset):
             files.append("std.npy")
         return files
 
+    def _upgrade_cache_v4(self, stored):
+        """In-place upgrade of a schema-4 cache (built with pe_mode='thermal', thermal_time
+        stored as (T, 2) = [reset, cumulative]) to schema 5 (raw (T,) only). Channel 0 is
+        the raw series, so no CSV re-read is needed. Returns the updated meta dict."""
+        if stored.get("schema_version") != 4:
+            return stored
+        pkl = os.path.join(self.cache, "thermal_time.pkl")
+        if os.path.exists(pkl):
+            with open(pkl, "rb") as f:
+                th = pickle.load(f)
+            if len(th) and np.ndim(th[0]) == 2:
+                print(f"Upgrading cache {self.cache}: thermal_time (T,2) -> (T,)")
+                th = [np.ascontiguousarray(np.asarray(t)[:, 0]) for t in th]
+                with open(pkl + ".tmp", "wb") as f:
+                    pickle.dump(th, f)
+                os.replace(pkl + ".tmp", pkl)
+        stored.pop("pe_mode", None)
+        stored["schema_version"] = 5
+        # the cache predates thermal_source; assume it was built with the raster in use
+        stored["thermal_source"] = os.path.basename(str(self.thermal)) if stored.get("use_thermal") else None
+        with open(os.path.join(self.cache, "cache_meta.json"), "w") as f:
+            json.dump(stored, f, indent=2)
+        return stored
+
     def cache_exists(self):
         if not all(os.path.exists(os.path.join(self.cache, f))
                    for f in self._required_cache_files()):
@@ -191,12 +217,14 @@ class Dataset(torch.utils.data.Dataset):
         except Exception:
             return False
 
+        stored = self._upgrade_cache_v4(stored)
         current = self._cache_signature()
 
         if "feature_hash" not in current:
             # no CSVs left on disk: feature signature cannot be verified
             stored_reduced = {k: v for k, v in stored.items()
                               if k not in ("feature_hash", "n_features")}
+            stored.pop("pe_mode", None)
             if stored_reduced != current:
                 print(f"Cache signature mismatch in {self.cache} - rebuilding from CSV")
                 return False
@@ -225,9 +253,7 @@ class Dataset(torch.utils.data.Dataset):
 
         thermal_time = None
         if self.use_thermal:
-            thermal_time = df["thermal"].to_numpy(dtype=float)
-            if self.pe_mode == "thermal":
-                thermal_time = add_cumulative_channel(thermal_time)  # T x 2
+            thermal_time = df["thermal"].to_numpy(dtype=float)   # raw yearly-reset GDD, T
         std = float(df["std"].iloc[0]) if self.use_std else None
 
         return X, nutzcodes, doy, thermal_time, std
@@ -270,7 +296,10 @@ class Dataset(torch.utils.data.Dataset):
             print(f'NaN values detected in y_tensor at index {idx}')
 
         if self.use_thermal:
-            thermal_tensor = torch.from_numpy(self.thermal_time[idx]).float()
+            th = self.thermal_time[idx]
+            if self.pe_mode == "thermal":
+                th = add_cumulative_channel(th)                    # T -> T x 2, derived per access
+            thermal_tensor = torch.from_numpy(np.ascontiguousarray(th)).float()
         else:
             thermal_tensor = None
 

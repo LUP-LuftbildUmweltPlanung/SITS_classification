@@ -13,13 +13,13 @@ def _transformer_static():
         "model": "transformer",
         "pooling": "attention",             # "max" | "mean" | "attention". How the time axis collapses to one vector.
         "warmup": 600,                      # steps until the learning rate peaks, then decay with step^-0.5; the peak is set by learning_rate
-        "selection_metric": "rmse_w",         # validation metric picks best_model.pth
+        "selection_metric": "rmse",         # validation metric picks best_model.pth
                                             # regression: "rmse" | "rmse_w" | "r2" | "r2_w"
                                             # classification: "mean_f1" | "accuracy"
         "partition": 100,                   # Percentage of the training set actually used
         "norm_factor_features": 1e-4,       # Reflectance scaling. FORCE delivers int16 (0...10000), the model sees ~0..1
         "norm_factor_response": None,       # forced to None for hlgauss/classification. Target scaling, only relevant for plain regression
-        "pe_mode": "thermal",               # 'thermal'        abs = cumulative GDD, cyc = GDD with yearly reset
+        "pe_mode": "thermal_hybrid",               # 'thermal'        abs = cumulative GDD, cyc = GDD with yearly reset
                                             # 'calendar'       abs = day of window, cyc = day of year
                                             # 'thermal_hybrid' abs = day of window, cyc = cumulative GDD
         "pe_combine": "concat",             # 'add' (legacy) | 'concat' gives each time axis d_model/2 dims and keeps them separable
@@ -52,9 +52,9 @@ def _transformer_static():
                                             # series must give the same prediction (e.g. MSE between them), ramped in
                                             # over warmup. 0 = off.
                                             # The right value depends on the size of that MSE, i.e. on what is compared:
-                                            #   regression_hlgauss, regression_sigmoid   50   (values in [0,1])
-                                            #   regression, regression_relu              50 / target_range^2  
-                                            #   classification                           50 * nclasses        
+                                            #   regression_hlgauss, regression_sigmoid   10   (values in [0,1])
+                                            #   regression, regression_relu              10 / target_range^2  
+                                            #   classification                           10 * nclasses        
                                             # Sanity checks in log.csv: loss_cons should settle at a plateau after
                                             # the ramp, not crash by orders of magnitude, and frac_low/frac_high
                                             # must not fall to 0 - both mean the weight is too high and the model
