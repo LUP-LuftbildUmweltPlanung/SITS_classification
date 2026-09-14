@@ -25,7 +25,6 @@ import datetime
 import pandas as pd
 import geopandas as gpd
 from shapely.geometry import Point
-from rasterio.merge import merge
 from rasterio.warp import reproject, Resampling
 from rasterio.mask import mask
 from pytorch.utils.legacy_compat import install_legacy_pickle_compat
@@ -341,16 +340,16 @@ def predict(args_predict):
 
             files = glob.glob(f"{temp_folder}/{args_predict['project_name']}/FORCE/{basename}/tiles_tss/X*/predicted1.tif")
             output_filename = f"{proc_folder}/{args_predict['project_name']}/{os.path.basename(aoi.replace('.shp','.tif'))}"
-            mosaic_rasters(files, output_filename)
+            mosaic_rasters(files, output_filename, args_predict)
             
             if args_predict['model_path2'] is not None:
                 files2 = glob.glob(f"{temp_folder}/{args_predict['project_name']}/FORCE/{basename}/tiles_tss/X*/predicted2.tif")
                 output_filename2 = f"{proc_folder}/{args_predict['project_name']}/{os.path.basename(aoi.replace('.shp','_2.tif'))}"
-                mosaic_rasters(files2, output_filename2)
+                mosaic_rasters(files2, output_filename2, args_predict2)
             if (args_predict['model_path2'] is not None) and (args_predict['model_path3'] is not None):
                 files2 = glob.glob(f"{temp_folder}/{args_predict['project_name']}/FORCE/{basename}/tiles_tss/X*/predicted3.tif")
                 output_filename2 = f"{proc_folder}/{args_predict['project_name']}/{os.path.basename(aoi.replace('.shp','_3.tif'))}"
-                mosaic_rasters(files2, output_filename2)
+                mosaic_rasters(files2, output_filename2, args_predict3)
 
     else:
         predict_csv(model,args_predict)
@@ -405,43 +404,62 @@ def end_padding(batch_tensor, doy_tensor, thermal_tensor=None, valid=None):
     return batch_tensor, doy_tensor, thermal_tensor, valid_mask
 
 
-def mosaic_rasters(input_pattern, output_filename):
-    """
-    Mosaic rasters matching the input pattern and save to output_filename.
-
-    Parameters:
-    - input_pattern: str, a wildcard pattern to match input raster files (e.g., "./tiles/*.tif").
-    - output_filename: str, the name of the output mosaic raster file.
-    """
-
-    # Find all files matching the pattern
-    src_files_to_mosaic = [rasterio.open(fp) for fp in input_pattern]
-
-    # Mosaic the rasters
-    mosaic, out_transform = merge(src_files_to_mosaic)
-    #mosaic[mosaic == 0] = -9999
-    # Get metadata from one of the input files
-    out_meta = src_files_to_mosaic[0].meta.copy()
-
-    # Update metadata with new dimensions, transform, and compression (optional)
-    out_meta.update({
-        "driver": "GTiff",
-        "height": mosaic.shape[1],
-        "width": mosaic.shape[2],
-        "transform": out_transform,
-        "compress": "lzw"
-    })
-    if not os.path.exists(os.path.dirname(output_filename)):
-        print(f"output folder doesnt exist ... creating {os.path.dirname(output_filename)}")
-        os.makedirs(os.path.dirname(output_filename))
-    # Write the mosaic raster to disk
-    with rasterio.open(output_filename, "w", **out_meta) as dest:
-        dest.write(mosaic)
-
-    # Close the input files
-    for src in src_files_to_mosaic:
-        src.close()
-
+def mosaic_rasters(input_files, output_filename, args_predict=None):
+    """Mosaic aligned tiles into one BigTIFF by writing each tile into its window.
+    Never holds the full mosaic in memory. Tiles must share CRS, resolution and grid
+    alignment (FORCE tiles do). If the tiles are float32 and args_predict asks for an
+    integer output_dtype, the conversion happens here - useful for tiles written before
+    the setting existed."""
+    from rasterio.windows import from_bounds
+    srcs = [rasterio.open(fp) for fp in input_files]
+    try:
+        res = srcs[0].res
+        left   = min(s.bounds.left   for s in srcs)
+        bottom = min(s.bounds.bottom for s in srcs)
+        right  = max(s.bounds.right  for s in srcs)
+        top    = max(s.bounds.top    for s in srcs)
+        width  = int(round((right - left) / res[0]))
+        height = int(round((top - bottom) / res[1]))
+        meta = srcs[0].meta.copy()
+        convert = None
+        out_dtype = str((args_predict or {}).get("output_dtype", "")).lower()
+        if out_dtype in ("uint8", "uint16") and not np.issubdtype(np.dtype(meta["dtype"]), np.integer):
+            nodata = 255 if out_dtype == "uint8" else 65535
+            v_max = float((args_predict or {}).get("v_max", 1.0))
+            scale = (args_predict or {}).get("output_scale")
+            if scale is None:
+                scale = next((s for s in (10000, 1000, 100, 10, 1) if v_max * s <= nodata - 1), None)
+            if scale is None or v_max * scale > nodata - 1:
+                raise ValueError(f"output_scale={scale} x v_max={v_max} exceeds {out_dtype} range")
+            src_nodata = srcs[0].nodata if srcs[0].nodata is not None else -9999
+            convert = (out_dtype, float(scale), nodata, src_nodata)
+            meta.update(dtype=out_dtype, nodata=nodata)
+            log.info(f"mosaic converts float tiles -> {out_dtype}, scale x{scale:g}, nodata {nodata}")
+        is_int = np.issubdtype(np.dtype(meta["dtype"]), np.integer)
+        meta.update(driver="GTiff", height=height, width=width,
+                    transform=rasterio.transform.from_origin(left, top, res[0], res[1]),
+                    compress="lzw", predictor=2 if is_int else 3,
+                    tiled=True, blockxsize=512, blockysize=512, BIGTIFF="YES")
+        os.makedirs(os.path.dirname(output_filename), exist_ok=True)
+        with rasterio.open(output_filename, "w", **meta) as dst:
+            if convert:
+                dst.scales = [1.0 / convert[1]] * meta["count"]
+            elif srcs[0].scales and any(sc != 1.0 for sc in srcs[0].scales):
+                dst.scales = srcs[0].scales                # keep the scaling from the tiles
+            for s in tqdm(srcs, desc="mosaic", leave=False):
+                win = from_bounds(*s.bounds, transform=dst.transform).round_offsets().round_lengths()
+                data = s.read()
+                if convert:
+                    out_dtype, scale, nodata, src_nodata = convert
+                    conv = np.full(data.shape, nodata, dtype=out_dtype)
+                    valid = data != src_nodata
+                    conv[valid] = np.clip(np.round(data[valid] * scale), 0, nodata - 1).astype(out_dtype)
+                    data = conv
+                dst.write(data, window=win)
+        log.info(f"mosaic written: {output_filename} ({height} x {width}, {meta['dtype']})")
+    finally:
+        for s in srcs:
+            s.close()
 
 def load_model(model_path,args):
 
@@ -891,13 +909,36 @@ def reshape_and_save(predictions, tiles, args_predict):
     elif args_predict["response"] == "classification" and args_predict["probability"] == "top_3":
         reshaped_predictions = reshaped_predictions.astype("uint8")
         metadata.update(dtype=rasterio.uint8, count=num_bands, nodata=255)
-    else:
-        reshaped_predictions = reshaped_predictions.astype("float32")
-        metadata.update(dtype=rasterio.float32, count=num_bands, nodata=-9999)
+    else:  # regression
+        out_dtype = str(args_predict.get("output_dtype", "float32")).lower()
+        if out_dtype in ("uint8", "uint16"):
+            v_min = float(args_predict.get("v_min", 0.0)); v_max = float(args_predict.get("v_max", 1.0))
+            if v_min < 0:
+                raise ValueError(f"output_dtype={out_dtype} needs v_min >= 0, got {v_min} - use float32")
+            nodata = 255 if out_dtype == "uint8" else 65535
+            scale = args_predict.get("output_scale")
+            if scale is None:                         # auto: finest decimal scale that fits
+                scale = next((s for s in (10000, 1000, 100, 10, 1) if v_max * s <= nodata - 1), None)
+            if scale is None or v_max * scale > nodata - 1:
+                raise ValueError(f"output_scale={scale} x v_max={v_max} exceeds {out_dtype} range")
+            pred = reshaped_predictions if num_bands > 1 else reshaped_predictions[None]   # bands-first
+            out = np.full(pred.shape, nodata, dtype=out_dtype)
+            valid = pred != -9999
+            out[valid] = np.clip(np.round(pred[valid] * scale), 0, nodata - 1).astype(out_dtype)
+            reshaped_predictions = out if num_bands > 1 else out[0]
+            metadata.update(dtype=out_dtype, count=num_bands, nodata=nodata)
+            metadata["_scales"] = [1.0 / scale] * num_bands
+            log.info(f"output {out_dtype}, scale x{scale} (step {1/scale:g}), nodata {nodata}")
+        else:
+            reshaped_predictions = reshaped_predictions.astype("float32")
+            metadata.update(dtype=rasterio.float32, count=num_bands, nodata=-9999)
 
     output_path = os.path.join(tiles, "predicted.tif")
 
+    scales = metadata.pop("_scales", None)
     with rasterio.open(output_path, "w", **metadata) as dst:
+        if scales:
+            dst.scales = scales                    
         if num_bands == 1:
             dst.write(reshaped_predictions, 1)
         else:
