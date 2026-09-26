@@ -13,7 +13,7 @@ def _transformer_static():
         "model": "transformer",
         "pooling": "attention",             # "max" | "mean" | "attention". How the time axis collapses to one vector.
         "warmup": 600,                      # steps until the learning rate peaks, then decay with step^-0.5; the peak is set by learning_rate
-        "selection_metric": "rmse",         # validation metric picks best_model.pth
+        "selection_metric": "rmse_w",         # validation metric picks best_model.pth
                                             # regression: "rmse" | "rmse_w" | "r2" | "r2_w"
                                             # classification: "mean_f1" | "accuracy"
         "partition": 100,                   # Percentage of the training set actually used
@@ -36,6 +36,9 @@ def _transformer_static():
         "n_bins": 50,                       # Bins across [v_min, v_max]. Bin width = (v_max-v_min)/n_bins
         "n_pad": 10,                        # Bins added beyond each end, e.g. [-0.2, 1.2] here
         "sigma_min": 0.02,                  # std below this is raised to it, ~ one bin width, as the literature suggests
+        "sigma_scale": 0.5,                 # factor on the reference sigma before sigma_min. The std column is the
+                                            # label spread over the 3x3 neighbourhood (+-10 m), the actual displacement
+                                            # between reference and S2 grid is ~5 m        
         "v_min": 0.0,                       # Target range. Everything else (clipping thresholds, bin geometry) is
         "v_max": 1.0,                       # expressed relative to this span
         "weighting": "extremes",            # Loss sample weights, derived once from the training labels:

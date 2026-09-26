@@ -82,14 +82,16 @@ Set `response` in `args_train`:
 
 For reference data with a known per-sample uncertainty (e.g. canopy cover from drone mosaics with a
 `cc_std` column) the target is not a number but a Gaussian over histogram bins, and the model
-predicts that histogram (Imani & White 2018, Farebrother et al. 2024). The prediction is the mean of
-the predicted histogram, its spread is available as an uncertainty band.
+predicts that histogram (Imani & White 2018, Farebrother et al. 2024). The prediction is decoded from
+the predicted histogram (`decoder`, default median), its spread is available as an uncertainty band.
 
 Parameters in `config_hyperparameter.py` (`_transformer_static`):
 
 - `n_bins`, `n_pad` – bins across `[v_min, v_max]` plus padding bins beyond both ends, so values at the range limits can be represented without bias. Default 50 + 2×10 over [0, 1] → 70 logits.
 - `sigma_min` – lower bound on the per-sample std (≈ one bin width).
-- `zero_weight`, `max_weight` – extra sample weight on the two range limits, because "no canopy" and "fully covered" are physical states, not accidents of a continuous distribution. On top, samples are inversely weighted by their coarse-bin frequency within the batch.
+- `sigma_scale` – factor on the reference std before `sigma_min` is applied. The std column is the label spread over the 3×3 neighbourhood (±10 m), the actual displacement between reference and Sentinel-2 grid is ~5 m. Default 0.5; 1.0 reproduces the old behaviour, 0 means a fixed width of `sigma_min`. Stored in the checkpoint.
+- `weighting` – loss sample weights, derived once from the training labels: `default` (none), `inverse` (1/√count over coarse bins, for continuous long-tailed targets such as height), `extremes` (strata {v_min}, {v_max} and the interior each carry 1/3 of the loss, for cover targets with point masses at both limits).
+- `decoder` – histogram → value: `median` (default), `mean` or `mode`. Used for the validation metrics (model selection) and for inference; stored in the checkpoint and can be overridden at prediction time (`decoder_override`, section 2.6).
 - `v_min`, `v_max` – target range; all other settings (bins, clipping) are relative to it.
 
 Target distributions near the range limits are truncated symmetrically around the label
@@ -124,8 +126,9 @@ Optuna search (results next to the model in `optuna/`, browse with `optuna-dashb
 Training writes `best_model.pth` (selected by `selection_metric` on the validation split),
 `final_model.pth`, `log.csv`, `hyperparameters.json`, `preprocess_settings.json`,
 `valid_predictions_best.csv` and an `artifact_manifest.json` with hashes. MLflow logging is optional
-(`use_mlflow`; copy `mlflow_config.py.example` to `mlflow_config.py` and fill in the server
-details – that file is gitignored).
+(`use_mlflow`). Server and credentials come from environment variables (`MLFLOW_TRACKING_URI`,
+`MLFLOW_TRACKING_USERNAME/PASSWORD`, `MLFLOW_S3_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID/SECRET_ACCESS_KEY`);
+`mlflow_config.py` only holds `None` placeholders – never commit real values there.
 
 Evaluation protocol: the `val` split selects the checkpoint and drives early stopping, so its
 numbers in `log.csv` are optimistically biased. Report results from a `test` split that was never
@@ -147,17 +150,19 @@ Set `model_path` and the AOI shapefile(s); the observation year is taken from th
 
 Settings:
 - `chunksize` – pixels per GPU batch. Attention memory scales with chunksize × T², halve it on CUDA out-of-memory.
-- `row_block` – rows of a tile read and predicted at once (default `ROW_BLOCK = 512` in `pytorch/predict.py`). Host memory per block is bands × T × rows × width × 2 bytes; 500 rows of a 3-year tile need ~4 GB, a whole 3000-row tile 25 GB. Results do not depend on the block size.
+- `row_block` – rows of a tile read and predicted at once (default `ROW_BLOCK = 500` in `pytorch/predict.py`). Host memory per block is bands × T × rows × width × 2 bytes; 500 rows of a 3-year tile need ~4 GB, a whole 3000-row tile 25 GB. Results do not depend on the block size.
 - `thermal_time_prediction` – GDD raster, required for thermal `pe_mode`s; must cover the AOI.
 - `clip_below`, `clip_above` – snap predictions within this fraction of the range to the exact limit (e.g. 0.04 → predictions < 0.04 become 0).
 - `hlg_output_std` – write the predicted spread as a second band (HL-Gauss only).
+- `decoder_override` – HL-Gauss only: `None` uses the decoder stored in the checkpoint, `"median"`, `"mean"` or `"mode"` overrides it without retraining. Note that the model was selected with its own decoder.
+- `output_dtype`, `output_scale` – regression only: `"float32"` (nodata -9999), `"uint8"` (nodata 255) or `"uint16"` (nodata 65535). Stored as DN = round(value × scale), the scale factor is written to the GeoTIFF metadata so GDAL/QGIS show physical values. `output_scale=None` picks the finest decimal factor that fits (uint8 and [0, 1] → 100). Tiles are mosaicked into a tiled, compressed BigTIFF.
 - `probability` – classification only: `False` (class), `True` (all class probabilities), `"top_3"`.
 - `model_path2`, `model_path3` – apply further models to the same time series without re-running FORCE. Their `preprocess_settings.json` must match the primary model's band order, window and screening; this is checked at start.
 
 Which pixels get a prediction: a timestep counts as an observation only if every band has a
 value (same rule as training) and the bands are not all zero (FORCE writes 0-filled stripes at the
 edge of skipped blocks). Pixels with fewer than `MIN_OBS = 5` observations (`pytorch/predict.py`) get nodata.
-Inference runs in fp32, the precision the model was validated in.
+On CUDA, inference runs under bf16 autocast for speed; the model was validated in fp32.
 
 `reference_folder` switches to CSV mode: predicts the `test` CSVs of a reference dataset and writes
 `predictions.csv` / `.gpkg` with `label`, `prediction`, `spread` (HL-Gauss) and `ref_std`. This is
@@ -208,7 +213,7 @@ Results are reproducible up to GPU nondeterminism: seeds are set, attention on G
 
 ## Versioning
 
-3.0 
+2.4.0
 
 
 ## Authors

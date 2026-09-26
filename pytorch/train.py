@@ -507,6 +507,7 @@ def train(trial,args_train):
             v_min=args_train.get('v_min', 0.0),
             v_max=args_train.get('v_max', 1.0),
             sigma_min=args_train['sigma_min'],
+            sigma_scale=args_train.get('sigma_scale', 1.0),
             weighting=args_train.get('weighting', 'default'),
             decoder=args_train.get('decoder', 'median'),
         )
@@ -516,7 +517,8 @@ def train(trial,args_train):
         hl_gauss.set_reference(y_ref)
         print(f"HL-Gauss loss: {hl_gauss.total_bins} bins over "
               f"[{hl_gauss.v_min}, {hl_gauss.v_max}], "
-              f"sigma_min={args_train['sigma_min']}, weighting={hl_gauss.weighting}, "
+              f"sigma_min={args_train['sigma_min']}, sigma_scale={hl_gauss.sigma_scale}, "
+              f"weighting={hl_gauss.weighting}, "
               f"decoder={hl_gauss.decoder}"
               + (f", stratum weights={hl_gauss.ref_weights.cpu().numpy().round(3).tolist()}"
                  if hl_gauss.ref_weights is not None else ""))

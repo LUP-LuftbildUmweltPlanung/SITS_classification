@@ -201,7 +201,9 @@ def predict(args_predict):
     args_predict['store'] = os.path.dirname(args_predict['model_path'])
     model_path = args_predict['model_path']
     model = load_model(model_path, args_predict)
-
+    if args_predict.get("decoder_override"):
+        log.info(f"decoder: checkpoint={args_predict['decoder']} -> override={args_predict['decoder_override']}")
+        args_predict["decoder"] = args_predict["decoder_override"]
     # now pe_mode comes from the checkpoint's model_config
     pe_mode = args_predict.get("pe_mode", "calendar")
     if pe_mode in ("thermal", "thermal_hybrid") and args_predict["thermal_time_prediction"] is None:
@@ -232,6 +234,9 @@ def predict(args_predict):
         args_predict2['store'] = os.path.dirname(model_path2)
         check_same_preprocessing(os.path.dirname(model_path), os.path.dirname(model_path2))
         model2 = load_model(model_path2,args_predict2)
+        if args_predict2.get("decoder_override"):
+            log.info(f"decoder: checkpoint={args_predict2['decoder']} -> override={args_predict2['decoder_override']}")
+            args_predict2["decoder"] = args_predict2["decoder_override"]
         args_predict2['hl_gauss'] = build_hl_gauss(args_predict2)
     if (args_predict['model_path2'] is not None) and (args_predict['model_path3'] is not None):
         args_predict3 = args_predict.copy()
@@ -249,6 +254,9 @@ def predict(args_predict):
         args_predict3['store'] = os.path.dirname(model_path3)
         check_same_preprocessing(os.path.dirname(model_path), os.path.dirname(model_path3))
         model3 = load_model(model_path3,args_predict3)
+        if args_predict3.get("decoder_override"):
+            log.info(f"decoder: checkpoint={args_predict3['decoder']} -> override={args_predict3['decoder_override']}")
+            args_predict3["decoder"] = args_predict3["decoder_override"]
         args_predict3['hl_gauss'] = build_hl_gauss(args_predict3)
 
     # Save preprocessing settings for prediction

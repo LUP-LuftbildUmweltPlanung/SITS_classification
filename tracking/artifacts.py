@@ -184,6 +184,7 @@ def get_model_config(args):
         model_config["v_min"] = args.get("v_min", 0.0)
         model_config["v_max"] = args.get("v_max", 1.0)
         model_config["decoder"] = args.get("decoder", "median")
+        model_config["sigma_scale"] = args.get("sigma_scale", 1.0)
 
     return model_config
 

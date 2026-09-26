@@ -12,7 +12,7 @@ class HLGauss:
     DECODERS = ("mean", "median", "mode")
 
     def __init__(self, n_bins=50, n_pad=10, v_min=0.0, v_max=1.0,
-                 sigma_min=0.02, weighting="default", decoder="median",
+                 sigma_min=0.02, sigma_scale=1.0, weighting="default", decoder="median",
                  coarse_bin=0.2, symmetric_edges=True, device=None):
         if weighting not in self.WEIGHTINGS:
             raise ValueError(f"weighting must be one of {self.WEIGHTINGS}, got {weighting!r}")
@@ -21,6 +21,7 @@ class HLGauss:
         self.v_min = v_min
         self.v_max = v_max
         self.sigma_min = sigma_min
+        self.sigma_scale = float(sigma_scale)
         self.weighting = weighting
         self.decoder = decoder
         # per-stratum weight table, filled by set_reference() from the training labels
@@ -56,8 +57,9 @@ class HLGauss:
         return 0.5 * (1.0 + torch.erf(x / np.sqrt(2.0)))
 
     def target_distribution(self, y, sigma):
-        """y, sigma: [B] -> [B, total_bins] (Gleichung 1 im Paper)"""
-        sigma = sigma.clamp_min(self.sigma_min).unsqueeze(1)
+        # the reference sigma is the label spread over a 3x3 window (+-10 m), while the
+        # actual displacement between reference and S2 grid is ~5 m - sigma_scale rescales
+        sigma = (sigma * self.sigma_scale).clamp_min(self.sigma_min).unsqueeze(1)
         y = y.unsqueeze(1)
         edges = self.edges.unsqueeze(0)
         if self.symmetric_edges:
